@@ -41,6 +41,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 PLUGIN = "omarchy-hermes-guard"
@@ -63,6 +64,9 @@ Rules the guard lives by, which your answer must respect:
 - the guard is the only process allowed to run `hermes update`; never propose running it directly
 - never propose --force, never propose editing a receipt, a marker or a generated file to make a check pass
 - a stage on "active" whose run has stopped updating is INTERRUPTED: say so and offer no retry until a human looks
+- judge staleness ONLY from the `*_age_s` fields (seconds ago, computed on this host): a stage is fresh when its
+  started_age_s / the run's updated_age_s is small (well under 5 minutes) and INTERRUPTED only when updated_age_s
+  is large. Never subtract a run timestamp from now_utc: run timestamps are LOCAL wall-clock without an offset
 - a receipt outcome other than "success", or a non-empty user_action, is a failure even when the version looks right
 - if the run is still going (a stage is active and finished_at is empty and the run is fresh), your verdict is
   "watch" and choices is empty
@@ -182,6 +186,25 @@ def guard_brief() -> dict:
         return {"error": "overseer printed no JSON"}
 
 
+def stamp_age_s(stamp: str | None) -> int | None:
+    """Seconds since a run timestamp, or None when absent/unparseable.
+
+    guard-run.json writes LOCAL wall-clock time with no offset (`2026-12-19T18:47:41`), while the
+    brief carries `now_utc` — comparing the two naively made a live update read as 5 hours stale.
+    A naive stamp is therefore interpreted in this host's local timezone.
+    """
+    if not stamp:
+        return None
+    text = str(stamp).strip().replace(" ", "T", 1)
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.astimezone()
+    return int(time.time() - parsed.timestamp())
+
+
 def run_state() -> dict:
     raw = read_json(run_file())
     if not raw:
@@ -194,14 +217,19 @@ def run_state() -> dict:
                 "state": clean_text(stage.get("state"), 12),
                 "started_at": clean_text(stage.get("started_at"), 30),
                 "finished_at": clean_text(stage.get("finished_at"), 30),
+                "started_age_s": stamp_age_s(stage.get("started_at")),
+                "finished_age_s": stamp_age_s(stage.get("finished_at")),
             })
     return {
         "present": True,
-        "version": clean_text(raw.get("version"), 20),
-        "run_id": clean_text(raw.get("run_id"), 30),
+        "version": clean_text(raw.get("version"), 25),
+        "run_id": clean_text(raw.get("run_id"), 40),
         "started_at": clean_text(raw.get("started_at"), 30),
         "updated_at": clean_text(raw.get("updated_at"), 30),
         "finished_at": clean_text(raw.get("finished_at"), 30) or None,
+        "started_age_s": stamp_age_s(raw.get("started_at")),
+        "updated_age_s": stamp_age_s(raw.get("updated_at")),
+        "finished_age_s": stamp_age_s(raw.get("finished_at")),
         "exit_code": raw.get("exit_code"),
         "guard_pid": raw.get("guard_pid"),
         "stages": stages,
@@ -237,6 +265,8 @@ def build_context(trigger: str) -> dict:
     return {
         "trigger": trigger,
         "now_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "now_local": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "time_note": "run/stage timestamps are LOCAL wall-clock without offset; use *_age_s (seconds ago, computed on this host) to judge freshness or staleness, never now_utc minus a run timestamp",
         "guard_brief": guard_brief(),
         "run": run,
         "log_tail": log_tail(log_path),
