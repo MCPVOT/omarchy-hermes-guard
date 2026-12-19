@@ -45,6 +45,7 @@ BarWidget {
   property bool tuningBusy: false
   property string verifyLine: ""
   property string logTail: ""
+  property string pendingTrigger: ""
   property double nowSec: Date.now() / 1000
   property double lastChangeSec: 0
   property bool startedOnce: false
@@ -62,13 +63,24 @@ BarWidget {
     var doc = root.runDoc || {}
     if (!doc || !doc.stages || doc.stages.length === 0) return "idle"
     if (doc.finished_at) {
-      var clean = !doc.blockers || doc.blockers.length === 0
-      var failedStage = doc.stages.some(function(s) { return s.state === "failed" })
-      return (doc.exit_code === 0 && clean && !failedStage) ? "pass" : "fail"
+      var reverified = doc.reverify && doc.reverify.passed === true
+      var failedStage = doc.stages.some(function(s) {
+        return s.state === "failed" && !(reverified && s.name === "verify")
+      })
+      return ((doc.exit_code === 0 || reverified) && root.blockerList.length === 0 && !failedStage) ? "pass" : "fail"
     }
     if (doc.stages.some(function(s) { return s.state === "active" })) return "running"
     if (doc.stages.some(function(s) { return s.state === "failed" })) return "fail"
     return "running"
+  }
+
+  // A passed standalone re-verify supersedes a verify-only blocker in older records.
+  readonly property var blockerList: {
+    var doc = root.runDoc || {}
+    var list = (doc && doc.blockers) || []
+    var rv = doc && doc.reverify && doc.reverify.passed === true
+    if (!rv) return list
+    return list.filter(function(b) { return String(b).indexOf("verify:") !== 0 })
   }
 
   // A run that stopped updating while a stage is active is INTERRUPTED, not running.
@@ -188,7 +200,7 @@ BarWidget {
     root.runDoc = parsed
     root.lastChangeSec = Date.now() / 1000
     var after = root.phase
-    if ((before === "running" || before === "idle") && (after === "pass" || after === "fail")) {
+    if (before !== after && (after === "pass" || after === "fail")) {
       root.readLog()
       root.kickOverseer("finished")
     }
@@ -262,6 +274,11 @@ BarWidget {
       runFile.reload()
       overseerWatcher.reload()
       root.readLog()
+      if (root.pendingTrigger !== "") {
+        var trigger = root.pendingTrigger
+        root.pendingTrigger = ""
+        root.kickOverseer(trigger)
+      }
     }
     stdout: StdioCollector {
       waitForEnd: true
@@ -337,15 +354,15 @@ BarWidget {
       return
     }
     if (action === "quarantine") {
+      root.pendingTrigger = "quarantine"
       actionProcess.command = [root.guardBin, "quarantine", "--apply"]
       actionProcess.running = true
-      root.kickOverseer("quarantine")
       return
     }
     if (action === "verify") {
+      root.pendingTrigger = "verify"
       actionProcess.command = [root.guardBin, "verify"]
       actionProcess.running = true
-      root.kickOverseer("verify")
       return
     }
   }
@@ -550,15 +567,15 @@ BarWidget {
 
       Text {
         width: parent.width
-        visible: root.verifyLine !== "" || (root.runDoc && (root.runDoc.blockers || []).length > 0)
+        visible: root.verifyLine !== "" || root.blockerList.length > 0
           || (root.runDoc && (root.runDoc.warnings || []).length > 0) || root.stalled
         textFormat: Text.PlainText
         text: root.stalled
           ? "Stage \u201C" + (root.activeIndex >= 0 ? root.stageList[root.activeIndex].name : "?") + "\u201D stopped updating \u2014 the guard pid may be gone. Do not retry before looking at the log."
           : root.verifyLine !== "" ? root.verifyLine
-          : ((root.runDoc.blockers || []).length > 0 ? "\u2716 " + root.runDoc.blockers[0]
+          : (root.blockerList.length > 0 ? "\u2716 " + root.blockerList[0]
              : "\u26A0 " + ((root.runDoc.warnings || [])[0] || ""))
-        color: root.stalled || (root.runDoc.blockers || []).length > 0 ? root.red : root.amber
+        color: root.stalled || root.blockerList.length > 0 ? root.red : root.amber
         font.family: Style.font.family
         font.pixelSize: Style.font.bodySmall
         wrapMode: Text.WordWrap

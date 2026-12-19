@@ -67,6 +67,9 @@ Rules the guard lives by, which your answer must respect:
 - judge staleness ONLY from the `*_age_s` fields (seconds ago, computed on this host): a stage is fresh when its
   started_age_s / the run's updated_age_s is small (well under 5 minutes) and INTERRUPTED only when updated_age_s
   is large. Never subtract a run timestamp from now_utc: run timestamps are LOCAL wall-clock without an offset
+- `run.reverify` is a standalone `verify` re-run against this finished run: when reverify.passed is true and no
+  other blocker or failed stage remains, the current verdict is verified — answer "clear" and note that the
+  original verify failure was fixed and re-verified (the guard has already updated exit_code and the stages)
 - a receipt outcome other than "success", or a non-empty user_action, is a failure even when the version looks right
 - if the run is still going (a stage is active and finished_at is empty and the run is fresh), your verdict is
   "watch" and choices is empty
@@ -175,8 +178,10 @@ def guard_brief() -> dict:
     """`hermes-update-guard overseer --json` — the guard's own measured brief."""
     binary = os.environ.get("OMARCHY_GUARD_BIN") or "hermes-update-guard"
     try:
-        proc = subprocess.run([binary, "overseer", "--json"], capture_output=True, text=True, timeout=25)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        proc = subprocess.run([binary, "overseer", "--json"], capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return {"error": "the guard brief timed out after 60s (a probe was slow or waiting on a lock)"}
+    except OSError as exc:
         return {"error": f"{type(exc).__name__}: the guard did not answer"}
     if proc.returncode != 0:
         return {"error": f"overseer exit {proc.returncode}", "stderr": clean_text(proc.stderr, 300)}
@@ -220,6 +225,7 @@ def run_state() -> dict:
                 "started_age_s": stamp_age_s(stage.get("started_at")),
                 "finished_age_s": stamp_age_s(stage.get("finished_at")),
             })
+    rv = raw.get("reverify") if isinstance(raw.get("reverify"), dict) else None
     return {
         "present": True,
         "version": clean_text(raw.get("version"), 25),
@@ -236,6 +242,12 @@ def run_state() -> dict:
         "blockers": [clean_text(b, 140) for b in (raw.get("blockers") or [])][:8],
         "warnings": [clean_text(w, 140) for w in (raw.get("warnings") or [])][:8],
         "profiles": len(raw.get("profiles") or []),
+        "reverify": None if rv is None else {
+            "at": clean_text(rv.get("at"), 30),
+            "at_age_s": stamp_age_s(rv.get("at")),
+            "passed": rv.get("passed") is True,
+            "failures": [clean_text(f, 160) for f in (rv.get("failures") or [])][:6],
+        },
     }
 
 
