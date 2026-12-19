@@ -130,13 +130,13 @@ BarWidget {
 
   // A reading is about the state at the moment it was taken. Show its age, and never offer its
   // buttons while a run is live: they were written for a state that has already moved.
-  readonly property double overseerAt: Number((root.overseer && root.overseer.at) || 0)
   readonly property bool choicesStale: root.phase === "running"
+  readonly property string overseerAge: root.ageOf(root.overseer && root.overseer.at)
 
-  function ageOf(sec, now) {
-    if (!sec || sec <= 0) return ""
-    var base = (now && now > 0) ? now : Date.now() / 1000
-    var s = Math.max(0, Math.round(base - sec))
+  function ageOf(raw) {
+    var sec = Number(raw)
+    if (!raw || isNaN(sec) || sec <= 0) return ""
+    var s = Math.max(0, Math.round(Date.now() / 1000 - sec))
     if (s < 60) return "just now"
     if (s < 5400) return Math.round(s / 60) + " min ago"
     return Math.round(s / 3600) + " h ago"
@@ -589,7 +589,7 @@ BarWidget {
           textFormat: Text.PlainText
           text: root.overseerBusy ? "reading\u2026"
             : root.overseerVerdict === "" ? "no reading yet"
-            : root.overseerVerdict + (root.overseerAt > 0 ? " \u00B7 " + root.ageOf(root.overseerAt, root.nowSec) : "")
+            : root.overseerVerdict + (root.overseerAge !== "" ? " \u00B7 " + root.overseerAge : "")
           color: root.overseerBusy ? root.cyan : root.overseerColor
           font.family: Style.font.family
           font.pixelSize: Style.font.bodySmall
