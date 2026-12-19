@@ -295,7 +295,7 @@ BarWidget {
   function readLog() {
     if (logProcess.running) return
     // Trim each line so a long log line wraps into the tail instead of pushing the card taller.
-    logProcess.command = ["sh", "-c", "tail -n 4 \"$1\" | cut -c1-64", "sh", root.logPath]
+    logProcess.command = ["sh", "-c", "tail -n 4 \"$1\" | cut -c1-46", "sh", root.logPath]
     logProcess.running = true
   }
 
