@@ -1,0 +1,164 @@
+# omarchy-hermes-guard
+
+**A Hermes Agent update, from the Omarchy bar — with a DeepSeek overseer reading the whole run.**
+
+`hermes-update-guard` already gates an update with preflight, a WAL-safe backup and a verify pass,
+and writes each stage to `guard-run.json`. This plugin puts that on the bar: one mark, one control
+room, one **START** button. While the guard runs, a DeepSeek overseer reads the measured state and
+the log tail and answers three things — did this run pass, what (if anything) is wrong, and which
+one of a fixed set of moves should the operator make next. The operator picks one. The model never
+names a command.
+
+<p align="center"><img src="assets/flow.svg" width="100%" alt="omarchy-hermes-guard flow: 01 START (bar mark HG, click opens the control room, START runs hermes-update-guard update --detached --close-desktop) → 02 GUARD (preflight, export, backup, update, verify; guard-run.json; one stage at a time) → 03 OVERSEER (hermes-update-guard overseer --json + run state + log tail → DeepSeek; it reads, never runs) → 04 CHOOSE (verdict clear / watch / stop; choices retry, quarantine, verify, open_log, stop) → 05 TUNE (keep N restore points, full backup on/off, close desktop on/off; applied to the next START only). What the overseer may not do: it never names a command — it answers an action id from a fixed allowlist; the widget maps that id to a command it owns."></p>
+
+## Install
+
+```bash
+omarchy plugin add https://github.com/MCPVOT/omarchy-hermes-guard.git --enable
+omarchy bar put mcpvot.guard --section right
+```
+
+Requirements:
+
+- [`hermes-update-guard`](https://github.com/MCPVOT/hermes-update-guard) on `PATH` (the plugin was
+  built against 0.8.3; anything that has `overseer --json` and `guard-run.json` works)
+- `python3` (the overseer bridge is stdlib-only — no pip install)
+- an OpenRouter key: `OPENROUTER_API_KEY` in the environment, `~/.hermes/profiles/mcpvot/.env` or
+  `~/.hermes/.env`. The model defaults to `deepseek/deepseek-v4.1-flash-1214`.
+
+## The bar mark
+
+| mark | colour | meaning |
+| --- | --- | --- |
+| `HG` | grey | idle — no run recorded |
+| `HG▸` | cyan | a run is in progress (`preflight…`, `backup…`, `update…`) |
+| `HG` | green | the last run is **verified** — `exit_code` 0, no blockers, no failed stage |
+| `HG!` | red | the last run stopped (blockers, a failed stage, or a non-zero exit) |
+| `HG?` | amber | interrupted — a stage is `active` but the state file stopped moving |
+
+## The control room
+
+<p align="center"><img src="docs/guard-verified.png" width="420" alt="verified: HERMES GUARD verified, five green stage bars, START GUARDED UPDATE, OVERSEER · DEEPSEEK clear with notes, TUNE row, log tail"></p>
+
+<p align="center"><img src="docs/guard-stopped.png" width="420" alt="stopped: backup stage red, blocker line, OVERSEER · DEEPSEEK stop with three choice buttons: Quarantine stale markers, Open update log, Leave as is"></p>
+
+A click (or `omarchy-shell mcpvot.guard toggle`) opens the card:
+
+- **header** — `HERMES GUARD`, the state word, the guard version
+- **stage rail** — `preflight · export · backup · update · verify`, each lit from the guard's own
+  `guard-run.json`; the active one pulses (motion is `Style.duration`, so it holds still when
+  animations are off)
+- **START** — runs `hermes-update-guard update --detached`, plus the flags the TUNE row sets
+- **ASK** — re-reads the state through the overseer right now
+- **blocker line** — the first blocker (red), the first warning (amber), or the last `verify` output
+- **OVERSEER · DEEPSEEK** — verdict (`clear` / `watch` / `stop` / `unknown`) with the age of the
+  reading, a one-line headline, up to four notes, and — when the verdict is `stop` — up to three
+  **choice buttons**
+- **TUNE** — `keep N`, `✓ full backup`, `✓ close desktop`
+- **log tail** — the last four lines of `guard-update.log`, trimmed to fit
+
+## The overseer
+
+The widget never talks to a model itself. It runs [`scripts/overseer.py`](scripts/overseer.py), which:
+
+1. runs `hermes-update-guard overseer --json` — the guard's own measured brief
+2. adds `~/.hermes/backups/guard-run.json` (stages, blockers, warnings, exit code) and the tail of
+   `guard-update.log`
+3. sends that, with the current tuning, to DeepSeek on OpenRouter
+4. validates the answer and writes one file the widget reads: `overseer.json`
+
+It runs on **start**, when the run **finishes** (the widget watches the state file), after a
+choice action, and on **ASK**.
+
+### What it may answer
+
+```json
+{
+  "verdict": "stop",
+  "headline": "Backup failed: 2 stale .hermes-update markers blocked the run",
+  "notes": ["Run 20261219-231502 exited 1 at backup; nothing was touched, update and verify never ran."],
+  "choices": [
+    {"action": "quarantine", "label": "Quarantine stale markers", "why": "Moves the 2 stale markers to backups/update-state-quarantine/."},
+    {"action": "open_log", "label": "Open update log", "why": "Review the failure detail before deciding on a retry."},
+    {"action": "stop", "label": "Leave as is", "why": "Do nothing now."}
+  ],
+  "tuning": {"keep": null, "no_secrets": null, "close_desktop": true}
+}
+```
+
+`action` must be one of five ids, and the **widget** maps each id to a command it already owns:
+
+| action | what the widget runs |
+| --- | --- |
+| `retry` | the same START command, only when the run is not live |
+| `quarantine` | `hermes-update-guard quarantine --apply`, then a fresh reading |
+| `verify` | `hermes-update-guard verify`, its last lines shown in the blocker line, then a fresh reading |
+| `open_log` | `xdg-open` on the update log |
+| `stop` | clears the buttons; nothing runs |
+
+Everything the model returns is untrusted text: lengths are capped, the verdict is checked against
+`clear|watch|stop`, unknown actions are dropped, the notes are rendered with `Text.PlainText`, and a
+failed or malformed answer still writes a document (`verdict: "unknown"`, `error: "…"`) so the card
+says so instead of hanging. The system prompt forbids `--force`, receipt edits and "retry while a
+run is live"; the allowlist is the part that is enforced.
+
+### Environment overrides
+
+| variable | default |
+| --- | --- |
+| `OMARCHY_GUARD_MODEL` | `deepseek/deepseek-v4.1-flash-1214` |
+| `OMARCHY_GUARD_ENDPOINT` | `https://openrouter.ai/api/v1/chat/completions` |
+| `OMARCHY_GUARD_STATE_DIR` | `~/.local/state/omarchy-guard` |
+| `OMARCHY_GUARD_HERMES_HOME` | `$HERMES_HOME` or `~/.hermes` |
+| `HERMES_PROFILE` | `mcpvot` (which profile's `.env` is read for the key) |
+| `OMARCHY_GUARD_BIN` | `hermes-update-guard` |
+| `OPENROUTER_API_KEY` | — read from that profile's `.env` if unset |
+
+## Fine-tune
+
+The TUNE row writes `~/.local/state/omarchy-guard/tuning.json` (`scripts/overseer.py tune keep=3`),
+and the next START reads it:
+
+| knob | flag | default |
+| --- | --- | --- |
+| `keep` — old restore points to keep (`0` = all) | `--keep N` | `0` |
+| `no_secrets` — leave `.env` and `auth.json` out of the backup | `--no-secrets` | off (`✓ full backup`) |
+| `close_desktop` — close the Hermes desktop app before the update | `--close-desktop` | on |
+
+The overseer can suggest tuning in its `tuning` field (for example `close_desktop: true` while the
+desktop is running) — as a recommendation in its notes; the operator's toggle is what changes it.
+
+## Files it reads and writes
+
+| path | who writes it | who reads it |
+| --- | --- | --- |
+| `~/.hermes/backups/guard-run.json` | the guard | the widget (`stateFile`) |
+| `~/.hermes/backups/guard-update.log` | the guard | the widget (tail) |
+| `~/.local/state/omarchy-guard/overseer.json` | `scripts/overseer.py` | the widget (`overseerFile`) |
+| `~/.local/state/omarchy-guard/tuning.json` | the widget via `scripts/overseer.py tune` | the widget, `scripts/overseer.py` |
+
+The widget starts no process while idle — only a 1 s clock while the card is open or a run is live,
+and a 2.5 s re-read of the two JSON files while a run is live.
+
+## Hotkeys and scripts
+
+```bash
+omarchy-shell mcpvot.guard toggle     # open/close the card
+omarchy-shell mcpvot.guard launch     # the START button, for a Hyprland keybind
+omarchy-shell mcpvot.guard review     # ASK — a fresh reading
+```
+
+```conf
+bind = SUPER, U, exec, omarchy-shell mcpvot.guard launch
+```
+
+## Development
+
+```bash
+omarchy plugin validate ./omarchy-hermes-guard
+omarchy agent look plugin ./omarchy-hermes-guard --out preview.png
+python3 scripts/overseer.py --print-prompt        # dry run: what would be sent
+python3 scripts/overseer.py review --trigger manual
+```
+
+MIT · MCPVOT · the guard itself lives in [MCPVOT/hermes-update-guard](https://github.com/MCPVOT/hermes-update-guard)

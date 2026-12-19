@@ -1,0 +1,731 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+
+// Hermes guard — start a guarded Hermes update from the bar, with a DeepSeek overseer.
+//
+// Three sources, all local files:
+//   ~/.hermes/backups/guard-run.json        the guard's own run state (stages, blockers, exit code)
+//   ~/.local/state/omarchy-guard/overseer.json   what the DeepSeek overseer last said
+//   ~/.local/state/omarchy-guard/tuning.json     the operator's fine-tune for the next run
+//
+// The widget runs the guard binary (`hermes-update-guard update --detached`) and the bridge
+// script (`scripts/overseer.py`), which is the only thing that talks to a model. The model
+// never names a command: it answers with an action id from a fixed set, and the widget maps
+// that id to a command it already knows.
+BarWidget {
+  id: root
+  moduleName: "mcpvot.guard"
+
+  readonly property string homeDir: Quickshell.env("HOME")
+  property string stateFile: root.expand(setting("stateFile", "~/.hermes/backups/guard-run.json"))
+  property string overseerFile: root.expand(setting("overseerFile", "~/.local/state/omarchy-guard/overseer.json"))
+  property string tuningFile: root.expand(setting("tuningFile", "~/.local/state/omarchy-guard/tuning.json"))
+  property string guardBin: String(setting("guardBinary", "hermes-update-guard"))
+  readonly property string pluginDir: String(Qt.resolvedUrl(".")).replace(/^file:\/\//, "")
+  readonly property string bridge: root.pluginDir + "scripts/overseer.py"
+
+  readonly property color cyan: "#00e5ff"
+  readonly property color green: "#00ff9c"
+  readonly property color amber: "#ffb454"
+  readonly property color red: "#ff6b6b"
+  readonly property color dim: "#3f5a50"
+  readonly property color ink: root.bar ? root.bar.foreground : "#e5e7eb"
+  readonly property color faint: Qt.darker(ink, 1.7)
+
+  property bool opened: false
+  property var runDoc: ({})
+  property var overseer: ({})
+  property var tuning: ({ keep: 0, no_secrets: false, close_desktop: true })
+  property bool overseerBusy: false
+  property bool actionBusy: false
+  property bool tuningBusy: false
+  property string verifyLine: ""
+  property string logTail: ""
+  property double nowSec: Date.now() / 1000
+  property double lastChangeSec: 0
+  property bool startedOnce: false
+
+  readonly property var stageNames: ["preflight", "export", "backup", "update", "verify"]
+
+  function expand(path) {
+    return String(path).replace(/^~/, root.homeDir)
+  }
+
+  // ------------------------------------------------------------------ derived state
+
+  // idle | running | pass | fail — the guard writes "waiting" until it reaches a stage.
+  readonly property string phase: {
+    var doc = root.runDoc || {}
+    if (!doc || !doc.stages || doc.stages.length === 0) return "idle"
+    if (doc.finished_at) {
+      var clean = !doc.blockers || doc.blockers.length === 0
+      var failedStage = doc.stages.some(function(s) { return s.state === "failed" })
+      return (doc.exit_code === 0 && clean && !failedStage) ? "pass" : "fail"
+    }
+    if (doc.stages.some(function(s) { return s.state === "active" })) return "running"
+    if (doc.stages.some(function(s) { return s.state === "failed" })) return "fail"
+    return "running"
+  }
+
+  // A run that stopped updating while a stage is active is INTERRUPTED, not running.
+  readonly property bool stalled: root.phase === "running" && root.lastChangeSec > 0
+    && (root.nowSec - root.lastChangeSec) > 90
+
+  readonly property int activeIndex: {
+    var stages = root.stageList
+    for (var i = 0; i < stages.length; i++) if (stages[i].state === "active") return i
+    return -1
+  }
+
+  readonly property var stageList: {
+    var doc = root.runDoc || {}
+    var written = (doc.stages && doc.stages.length) ? doc.stages : []
+    var out = []
+    for (var i = 0; i < root.stageNames.length; i++) {
+      var name = root.stageNames[i]
+      var found = null
+      for (var j = 0; j < written.length; j++) if (written[j].name === name) found = written[j]
+      out.push({ name: name, state: found && found.state ? String(found.state) : "waiting" })
+    }
+    return out
+  }
+
+  readonly property string stateName: root.stalled ? "stalled" : root.phase
+
+  readonly property color phaseColor: root.stalled ? root.amber
+    : root.phase === "pass" ? root.green
+    : root.phase === "fail" ? root.red
+    : root.phase === "running" ? root.cyan
+    : root.dim
+
+  readonly property string phaseText: root.stalled ? "interrupted"
+    : root.phase === "pass" ? "verified"
+    : root.phase === "fail" ? "stopped"
+    : root.phase === "running" ? (root.activeIndex >= 0 ? root.stageList[root.activeIndex].name + "…" : "running…")
+    : "idle"
+
+  readonly property string suffix: root.stalled ? "?"
+    : root.phase === "fail" ? "!"
+    : root.phase === "running" ? "\u25B8"
+    : ""
+
+  readonly property string glyph: "HG" + root.suffix
+
+  readonly property string overseerVerdict: {
+    var o = root.overseer || {}
+    return String(o.verdict || "")
+  }
+
+  readonly property color overseerColor: root.overseerVerdict === "clear" ? root.green
+    : root.overseerVerdict === "stop" ? root.red
+    : root.overseerVerdict === "watch" ? root.amber
+    : root.dim
+
+  readonly property var notes: (root.overseer && root.overseer.notes) ? root.overseer.notes : []
+  readonly property var choices: (root.overseer && root.overseer.choices) ? root.overseer.choices : []
+
+  // A reading is about the state at the moment it was taken. Show its age, and never offer its
+  // buttons while a run is live: they were written for a state that has already moved.
+  readonly property double overseerAt: Number((root.overseer && root.overseer.at) || 0)
+  readonly property bool choicesStale: root.phase === "running"
+
+  function ageOf(sec, now) {
+    if (!sec || sec <= 0) return ""
+    var base = (now && now > 0) ? now : Date.now() / 1000
+    var s = Math.max(0, Math.round(base - sec))
+    if (s < 60) return "just now"
+    if (s < 5400) return Math.round(s / 60) + " min ago"
+    return Math.round(s / 3600) + " h ago"
+  }
+
+  readonly property string logPath: {
+    var doc = root.runDoc || {}
+    return doc.log_path ? String(doc.log_path) : (root.homeDir + "/.hermes/backups/guard-update.log")
+  }
+
+  // ------------------------------------------------------------------ file watchers
+
+  FileView {
+    id: runFile
+    path: root.stateFile
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onTextChanged: root.applyRun(text())
+  }
+
+  FileView {
+    id: overseerWatcher
+    path: root.overseerFile
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onTextChanged: root.applyOverseer(text())
+  }
+
+  FileView {
+    id: tuningWatcher
+    path: root.tuningFile
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onTextChanged: root.applyTuning(text())
+  }
+
+  function applyRun(raw) {
+    if (!raw || String(raw).trim() === "") {
+      root.runDoc = ({})
+      return
+    }
+    var parsed
+    try { parsed = JSON.parse(raw) } catch (e) { return }
+    if (!parsed || typeof parsed !== "object") return
+    var before = root.phase
+    root.runDoc = parsed
+    root.lastChangeSec = Date.now() / 1000
+    var after = root.phase
+    if ((before === "running" || before === "idle") && (after === "pass" || after === "fail")) {
+      root.readLog()
+      root.kickOverseer("finished")
+    }
+  }
+
+  function applyOverseer(raw) {
+    if (!raw || String(raw).trim() === "") { root.overseer = ({}); return }
+    try { root.overseer = JSON.parse(raw) } catch (e) { root.overseer = ({}) }
+  }
+
+  function applyTuning(raw) {
+    var defaults = { keep: 0, no_secrets: false, close_desktop: true }
+    if (!raw || String(raw).trim() === "") { root.tuning = defaults; return }
+    try {
+      var parsed = JSON.parse(raw)
+      root.tuning = {
+        keep: Number(parsed.keep) || 0,
+        no_secrets: parsed.no_secrets === true,
+        close_desktop: parsed.close_desktop !== false
+      }
+    } catch (e) { root.tuning = defaults }
+  }
+
+  // A clock, but only while something is moving: an idle widget starts no timers.
+  Timer {
+    interval: 1000
+    repeat: true
+    running: root.opened || root.phase === "running" || root.overseerBusy
+    onTriggered: root.nowSec = Date.now() / 1000
+  }
+
+  // Fallback re-read while a run is live: a writer that replaces the file by rename can
+  // leave the watch on the old inode.
+  Timer {
+    interval: 2500
+    repeat: true
+    running: root.phase === "running" || root.overseerBusy
+    onTriggered: {
+      runFile.reload()
+      overseerWatcher.reload()
+    }
+  }
+
+  // ------------------------------------------------------------------ processes
+
+  Process {
+    id: startProcess
+    running: false
+    command: []
+    onExited: function(code) { root.readLog() }
+  }
+
+  Process {
+    id: overseerProcess
+    running: false
+    command: []
+    onRunningChanged: root.overseerBusy = running
+    onExited: function(code) {
+      root.overseerBusy = false
+      overseerWatcher.reload()
+    }
+  }
+
+  Process {
+    id: actionProcess
+    running: false
+    command: []
+    onRunningChanged: root.actionBusy = running
+    onExited: function(code) {
+      root.actionBusy = false
+      runFile.reload()
+      overseerWatcher.reload()
+      root.readLog()
+    }
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var text = String(text || "").trim()
+        if (text !== "") root.verifyLine = text.split("\n").slice(-3).join(" · ").slice(0, 240)
+      }
+    }
+  }
+
+  Process {
+    id: tuneProcess
+    running: false
+    command: []
+    onRunningChanged: root.tuningBusy = running
+    onExited: function(code) { tuningWatcher.reload() }
+  }
+
+  Process {
+    id: logProcess
+    running: false
+    command: []
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.logTail = String(text || "").trim()
+    }
+  }
+
+  // ------------------------------------------------------------------ actions
+
+  function readLog() {
+    if (logProcess.running) return
+    // Trim each line so a long log line wraps into the tail instead of pushing the card taller.
+    logProcess.command = ["sh", "-c", "tail -n 4 \"$1\" | cut -c1-64", "sh", root.logPath]
+    logProcess.running = true
+  }
+
+  function kickOverseer(trigger) {
+    if (overseerProcess.running) return
+    overseerProcess.command = ["python3", root.bridge, "review", "--trigger", trigger]
+    overseerProcess.running = true
+  }
+
+  function startUpdate() {
+    if (root.phase === "running" || startProcess.running) return
+    var cmd = [root.guardBin, "update", "--detached"]
+    var tune = root.tuning || {}
+    if (tune.close_desktop !== false) cmd.push("--close-desktop")
+    if (tune.no_secrets === true) cmd.push("--no-secrets")
+    if (Number(tune.keep) > 0) cmd.push("--keep", String(tune.keep))
+    startProcess.command = cmd
+    startProcess.running = true
+    root.startedOnce = true
+    root.verifyLine = ""
+    root.kickOverseer("start")
+  }
+
+  // The model answers with an action id; the command is ours.
+  function applyChoice(choice) {
+    if (!choice || root.actionBusy) return
+    var action = String(choice.action || "")
+    if (action === "retry") {
+      root.startUpdate()
+      return
+    }
+    if (action === "stop") {
+      root.overseer = Object.assign({}, root.overseer, { choices: [] })
+      return
+    }
+    if (action === "open_log") {
+      actionProcess.command = ["xdg-open", root.logPath]
+      actionProcess.running = true
+      return
+    }
+    if (action === "quarantine") {
+      actionProcess.command = [root.guardBin, "quarantine", "--apply"]
+      actionProcess.running = true
+      root.kickOverseer("quarantine")
+      return
+    }
+    if (action === "verify") {
+      actionProcess.command = [root.guardBin, "verify"]
+      actionProcess.running = true
+      root.kickOverseer("verify")
+      return
+    }
+  }
+
+  function cycleKeep() {
+    var steps = [0, 1, 2, 3, 5, 10]
+    var cur = Number((root.tuning || {}).keep) || 0
+    var next = steps[(steps.indexOf(cur) + 1) % steps.length]
+    root.setTuning("keep=" + next)
+  }
+
+  function toggle(key) {
+    var cur = (root.tuning || {})[key] === true
+    root.setTuning(key + "=" + (cur ? "false" : "true"))
+  }
+
+  function setTuning(pair) {
+    if (tuneProcess.running) return
+    var parts = pair.split("=")
+    // optimistic: the file watch confirms it a moment later
+    var next = Object.assign({}, root.tuning)
+    if (parts[0] === "keep") next.keep = Number(parts[1]) || 0
+    else if (parts[0] === "no_secrets" || parts[0] === "close_desktop") next[parts[0]] = parts[1] === "true"
+    root.tuning = next
+    tuneProcess.command = ["python3", root.bridge, "tune", pair]
+    tuneProcess.running = true
+  }
+
+  function stageColor(state) {
+    if (state === "done") return root.green
+    if (state === "active") return root.cyan
+    if (state === "failed") return root.red
+    return root.dim
+  }
+
+  // ------------------------------------------------------------------ bar
+
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
+
+  WidgetButton {
+    id: button
+    anchors.fill: parent
+    bar: root.bar
+    text: root.glyph
+    foreground: root.phaseColor
+    tooltipText: "hermes guard · " + root.phaseText
+      + (root.overseerVerdict !== "" ? " · overseer: " + root.overseerVerdict : "")
+    horizontalMargin: 7.5
+    onPressed: function(buttonCode) { root.togglePanel() }
+  }
+
+  // `omarchy-shell mcpvot.guard toggle` opens the same card a click does — a hotkey can reach
+  // it, and it is how the card is driven in a screenshot.
+  ShellIpc {
+    target: "mcpvot.guard"
+    function toggle(): string { root.togglePanel(); return root.opened ? "open" : "closed" }
+    function open(): string { root.togglePanel(true); return "open" }
+    function close(): string { root.opened = false; return "closed" }
+    function review(): string { root.kickOverseer("manual"); return "asked" }
+    // A hotkey can start the same guarded update the START button does.
+    function launch(): string { root.startUpdate(); return root.phase === "running" ? "running" : "started" }
+  }
+
+  function togglePanel(force) {
+    var next = force === true ? true : !root.opened
+    root.opened = next
+    if (next) {
+      runFile.reload()
+      overseerWatcher.reload()
+      tuningWatcher.reload()
+      root.readLog()
+    }
+  }
+
+  // ------------------------------------------------------------------ the control room
+
+  PopupCard {
+    id: card
+    anchorItem: button
+    owner: root
+    bar: root.bar
+    open: root.opened
+    contentWidth: card.fittedContentWidth(Style.space(372))
+    contentHeight: card.fittedContentHeight(column.implicitHeight)
+
+    Column {
+      id: column
+      width: card.contentWidth - Style.spacing.popupPadding * 2
+      spacing: Style.space(8)
+
+      // --- header ---------------------------------------------------------
+      Item {
+        width: parent.width
+        height: headerRow.implicitHeight
+
+        Row {
+          id: headerRow
+          spacing: Style.space(8)
+
+          Text {
+            id: titleText
+            textFormat: Text.PlainText
+            text: "HERMES GUARD"
+            color: root.ink
+            font.family: Style.font.family
+            font.pixelSize: Style.font.subtitle
+            font.letterSpacing: 1.4
+            font.weight: Font.DemiBold
+          }
+          Text {
+            textFormat: Text.PlainText
+            text: root.phaseText
+            color: root.phaseColor
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+            font.letterSpacing: 0.6
+          }
+        }
+        Text {
+          textFormat: Text.PlainText
+          text: (root.runDoc && root.runDoc.version) ? ("v" + root.runDoc.version) : ""
+          color: root.faint
+          font.family: Style.font.family
+          font.pixelSize: Style.font.bodySmall
+          anchors.right: parent.right
+          y: 4
+        }
+      }
+
+      // --- stage rail -----------------------------------------------------
+      Row {
+        width: parent.width
+        spacing: Style.space(4)
+
+        Repeater {
+          model: root.stageList
+          Column {
+            width: (column.width - Style.space(4) * 4) / 5
+            spacing: Style.space(4)
+
+            Rectangle {
+              width: parent.width
+              height: 3
+              radius: 1.5
+              color: root.stageColor(modelData.state)
+              opacity: modelData.state === "active" && !root.stalled ? fade : 1
+
+              SequentialAnimation on opacity {
+                running: modelData.state === "active" && !root.stalled
+                loops: Animation.Infinite
+                NumberAnimation { to: 0.35; duration: Style.duration(520); easing.type: Easing.InOutQuad }
+                NumberAnimation { to: 1; duration: Style.duration(520); easing.type: Easing.InOutQuad }
+              }
+            }
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              text: modelData.name
+              color: modelData.state === "waiting" ? root.faint : root.stageColor(modelData.state)
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              elide: Text.ElideRight
+            }
+          }
+        }
+      }
+
+      // --- START ------------------------------------------------------------
+      Row {
+        width: parent.width
+        spacing: Style.space(6)
+
+        Button {
+          id: startButton
+          width: parent.width - askButton.width - Style.space(6)
+          horizontalPadding: 12
+          verticalPadding: 8
+          bordered: true
+          text: (root.phase === "running" && !root.stalled) ? "RUNNING \u2026" : "\u25B6  START GUARDED UPDATE"
+          foreground: (root.phase === "running" || root.stalled) ? root.faint : root.cyan
+          accent: root.cyan
+          tooltipText: "hermes-update-guard update --detached"
+            + (((root.tuning || {}).close_desktop !== false) ? " --close-desktop" : "")
+            + ((root.tuning || {}).no_secrets === true ? " --no-secrets" : "")
+            + (Number((root.tuning || {}).keep) > 0 ? " --keep " + root.tuning.keep : "")
+          onClicked: root.startUpdate()
+        }
+
+        Button {
+          id: askButton
+          horizontalPadding: 10
+          verticalPadding: 8
+          bordered: true
+          text: root.overseerBusy ? "\u2026" : "ASK"
+          foreground: root.overseerBusy ? root.amber : root.ink
+          accent: root.cyan
+          tooltipText: "Ask the DeepSeek overseer to read the state now"
+          onClicked: root.kickOverseer("manual")
+        }
+      }
+
+      Text {
+        width: parent.width
+        visible: root.verifyLine !== "" || (root.runDoc && (root.runDoc.blockers || []).length > 0)
+          || (root.runDoc && (root.runDoc.warnings || []).length > 0) || root.stalled
+        textFormat: Text.PlainText
+        text: root.stalled
+          ? "Stage \u201C" + (root.activeIndex >= 0 ? root.stageList[root.activeIndex].name : "?") + "\u201D stopped updating \u2014 the guard pid may be gone. Do not retry before looking at the log."
+          : root.verifyLine !== "" ? root.verifyLine
+          : ((root.runDoc.blockers || []).length > 0 ? "\u2716 " + root.runDoc.blockers[0]
+             : "\u26A0 " + ((root.runDoc.warnings || [])[0] || ""))
+        color: root.stalled || (root.runDoc.blockers || []).length > 0 ? root.red : root.amber
+        font.family: Style.font.family
+        font.pixelSize: Style.font.bodySmall
+        wrapMode: Text.WordWrap
+      }
+
+      // --- overseer ---------------------------------------------------------
+      Rectangle {
+        width: parent.width
+        height: 1
+        color: Commons.Color.popups.border
+        opacity: 0.5
+      }
+
+      Row {
+        width: parent.width
+        spacing: Style.space(6)
+
+        Text {
+          textFormat: Text.PlainText
+          text: "OVERSEER \u00B7 DEEPSEEK"
+          color: root.faint
+          font.family: Style.font.family
+          font.pixelSize: Style.font.bodySmall
+          font.letterSpacing: 1.0
+          font.weight: Font.DemiBold
+        }
+        Text {
+          textFormat: Text.PlainText
+          text: root.overseerBusy ? "reading\u2026"
+            : root.overseerVerdict === "" ? "no reading yet"
+            : root.overseerVerdict + (root.overseerAt > 0 ? " \u00B7 " + root.ageOf(root.overseerAt, root.nowSec) : "")
+          color: root.overseerBusy ? root.cyan : root.overseerColor
+          font.family: Style.font.family
+          font.pixelSize: Style.font.bodySmall
+          font.weight: Font.DemiBold
+        }
+      }
+
+      Text {
+        width: parent.width
+        textFormat: Text.PlainText
+        text: root.overseerBusy
+          ? "The harness is reading the guard's measured state."
+          : (root.overseer && root.overseer.headline) ? String(root.overseer.headline)
+          : "Press ASK to have the overseer read this state."
+        color: root.overseerBusy ? root.faint : root.ink
+        font.family: Style.font.family
+        font.pixelSize: Style.font.body
+        wrapMode: Text.WordWrap
+      }
+
+      Column {
+        width: parent.width
+        spacing: Style.space(2)
+        visible: root.notes.length > 0 && !root.overseerBusy
+
+        Repeater {
+          model: root.notes
+          Text {
+            width: column.width
+            textFormat: Text.PlainText
+            text: "\u00B7 " + modelData
+            color: root.faint
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+            wrapMode: Text.WordWrap
+          }
+        }
+      }
+
+      // trouble-choose: the model names an action id, the widget owns the command
+      Column {
+        width: parent.width
+        spacing: Style.space(4)
+        visible: root.choices.length > 0 && !root.overseerBusy && !root.choicesStale
+
+        Repeater {
+          model: root.choices
+          Button {
+            width: parent.width
+            horizontalPadding: 10
+            verticalPadding: 6
+            bordered: true
+            text: String(modelData.label || modelData.action)
+            foreground: modelData.action === "retry" ? root.green
+              : modelData.action === "stop" ? root.faint
+              : root.cyan
+            accent: root.cyan
+            tooltipText: String(modelData.why || "")
+            onClicked: root.applyChoice(modelData)
+          }
+        }
+      }
+
+      // --- fine-tune ----------------------------------------------------------
+      Rectangle {
+        width: parent.width
+        height: 1
+        color: Commons.Color.popups.border
+        opacity: 0.5
+      }
+
+      Row {
+        width: parent.width
+        spacing: Style.space(6)
+
+        Text {
+          textFormat: Text.PlainText
+          text: "TUNE"
+          color: root.faint
+          font.family: Style.font.family
+          font.pixelSize: Style.font.bodySmall
+          font.letterSpacing: 1.0
+          font.weight: Font.DemiBold
+          anchors.verticalCenter: parent.verticalCenter
+        }
+
+        Button {
+          horizontalPadding: 8
+          verticalPadding: 4
+          bordered: true
+          fontSize: Style.font.bodySmall
+          text: "keep " + (Number((root.tuning || {}).keep) > 0 ? String(root.tuning.keep) : "all")
+          foreground: Number((root.tuning || {}).keep) > 0 ? root.cyan : root.faint
+          accent: root.cyan
+          tooltipText: "How many old restore points to keep (--keep N; all = keep everything)"
+          onClicked: root.cycleKeep()
+        }
+
+        Button {
+          horizontalPadding: 8
+          verticalPadding: 4
+          bordered: true
+          fontSize: Style.font.bodySmall
+          text: ((root.tuning || {}).no_secrets === true ? "\u2717" : "\u2713") + " full backup"
+          foreground: (root.tuning || {}).no_secrets === true ? root.amber : root.green
+          accent: root.cyan
+          tooltipText: "Include .env and auth.json in the restore point (--no-secrets turns this off)"
+          onClicked: root.toggle("no_secrets")
+        }
+
+        Button {
+          horizontalPadding: 8
+          verticalPadding: 4
+          bordered: true
+          fontSize: Style.font.bodySmall
+          text: ((root.tuning || {}).close_desktop === false ? "\u2717" : "\u2713") + " close desktop"
+          foreground: (root.tuning || {}).close_desktop === false ? root.amber : root.cyan
+          accent: root.cyan
+          tooltipText: "Close the Hermes desktop app before the update (--close-desktop)"
+          onClicked: root.toggle("close_desktop")
+        }
+      }
+
+      // --- log tail -----------------------------------------------------------
+      Text {
+        width: parent.width
+        visible: root.logTail !== ""
+        textFormat: Text.PlainText
+        text: root.logTail
+        color: root.faint
+        font.family: Style.font.family
+        font.pixelSize: Math.max(9, Style.font.bodySmall - 1)
+        wrapMode: Text.WrapAnywhere
+        maximumLineCount: 5
+        elide: Text.ElideRight
+      }
+    }
+  }
+}

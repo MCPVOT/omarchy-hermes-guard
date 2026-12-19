@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "id": "mcpvot.guard",
+  "name": "Hermes guard",
+  "version": "0.1.0",
+  "author": "MCPVOT",
+  "license": "MIT",
+  "description": "Start a guarded Hermes Agent update from the bar: a live stage rail, the guard's own blockers, and a DeepSeek overseer that reads the measured state, names what is wrong and offers the next move.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "activation": "on-demand",
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Hermes guard",
+    "description": "One click starts `hermes-update-guard update --detached`; the panel shows preflight, export, backup, update and verify, the log tail, and the DeepSeek overseer's verdict with buttons it may offer. Tune what the next run does (keep N restore points, full backup, close desktop) without editing a config file.",
+    "category": "AI",
+    "aliases": [
+      "guard",
+      "hermes guard",
+      "update"
+    ],
+    "allowMultiple": false,
+    "defaults": {
+      "stateFile": "~/.hermes/backups/guard-run.json",
+      "overseerFile": "~/.local/state/omarchy-guard/overseer.json",
+      "tuningFile": "~/.local/state/omarchy-guard/tuning.json",
+      "guardBinary": "hermes-update-guard"
+    },
+    "schema": [
+      {
+        "key": "stateFile",
+        "type": "path",
+        "label": "Guard run file",
+        "defaultValue": "~/.hermes/backups/guard-run.json",
+        "description": "Written by the guard on every stage change (`<home>/backups/guard-run.json`)."
+      },
+      {
+        "key": "overseerFile",
+        "type": "path",
+        "label": "Overseer reading",
+        "defaultValue": "~/.local/state/omarchy-guard/overseer.json",
+        "description": "Written by scripts/overseer.py after DeepSeek reviews the state."
+      },
+      {
+        "key": "tuningFile",
+        "type": "path",
+        "label": "Fine-tune file",
+        "defaultValue": "~/.local/state/omarchy-guard/tuning.json",
+        "description": "What the TUNE buttons change: keep, no_secrets, close_desktop. Applied to the next run only."
+      },
+      {
+        "key": "guardBinary",
+        "type": "string",
+        "label": "Guard binary",
+        "defaultValue": "hermes-update-guard",
+        "description": "Resolved on PATH, or an absolute path to the binary."
+      }
+    ]
+  },
+  "homepage": "https://github.com/MCPVOT/omarchy-hermes-guard",
+  "repository": "https://github.com/MCPVOT/omarchy-hermes-guard"
+}

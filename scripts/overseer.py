@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""DeepSeek overseer bridge for the omarchy-hermes-guard bar widget.
+
+The widget never talks to a model by itself. It runs this script, which:
+
+  1. asks the guard for its own measured brief   (`hermes-update-guard overseer --json`)
+  2. adds the live run state                     (`<home>/backups/guard-run.json`)
+  3. adds the tail of the update log             (`guard-update.log`)
+  4. sends all of it, with the tuning the operator chose, to DeepSeek on OpenRouter
+  5. validates the answer and writes ONE file the widget reads:
+         ~/.local/state/omarchy-guard/overseer.json
+
+Everything the model says is treated as untrusted text: lengths are capped, the verdict is
+checked against a fixed set, every choice action is checked against an allowlist (the widget
+maps an action id to a command it already knows — the model never names a command), and a
+failed or malformed answer still writes a document (verdict "unknown") so the widget can say
+so instead of hanging.
+
+Commands
+  overseer.py review [--trigger start|finished|verify|quarantine|manual]
+  overseer.py tune key=value [key=value ...]      # keep, no_secrets, close_desktop
+  overseer.py show                                # print the current overseer.json
+  overseer.py --print-prompt                      # dry run: print what would be sent
+
+Environment
+  OMARCHY_GUARD_STATE_DIR   default ~/.local/state/omarchy-guard
+  OMARCHY_GUARD_HERMES_HOME default $HERMES_HOME or ~/.hermes
+  OMARCHY_GUARD_MODEL       default deepseek/deepseek-v4.1-flash-1214
+  OMARCHY_GUARD_ENDPOINT    default https://openrouter.ai/api/v1/chat/completions
+  OPENROUTER_API_KEY        else read from the Hermes profile .env (never printed)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+PLUGIN = "omarchy-hermes-guard"
+DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214"
+DEFAULT_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+VERDICTS = ("clear", "watch", "stop")
+ACTIONS = ("retry", "quarantine", "verify", "open_log", "stop")
+KEEP_CHOICES = (0, 1, 2, 3, 5, 10)
+MAX_BODY = 24_000          # bytes of state we are willing to send
+MAX_LOG_LINES = 24
+TIMEOUT_S = 45
+
+DEFAULT_TUNING = {"keep": 0, "no_secrets": False, "close_desktop": True}
+
+SYSTEM = """You are the OVERSEER of a guarded Hermes Agent update. A small Omarchy bar widget runs the
+`hermes-update-guard` CLI and shows the operator what you say. You never run anything: you read the
+measured state below and answer with ONE JSON object.
+
+Rules the guard lives by, which your answer must respect:
+- the guard is the only process allowed to run `hermes update`; never propose running it directly
+- never propose --force, never propose editing a receipt, a marker or a generated file to make a check pass
+- a stage on "active" whose run has stopped updating is INTERRUPTED: say so and offer no retry until a human looks
+- a receipt outcome other than "success", or a non-empty user_action, is a failure even when the version looks right
+- if the run is still going (a stage is active and finished_at is empty and the run is fresh), your verdict is
+  "watch" and choices is empty
+- if last_run is null and no run state is present, the guard is idle and ready: verdict "clear", no choices
+
+verdict meaning:
+- "clear"  the run finished and verified, or the guard is idle and ready to start: nothing to fix
+- "watch"  the run is in progress, or a warning exists that is not blocking
+- "stop"   something is wrong or needs the operator's decision now
+
+choices: 0-3 entries, only when verdict is "stop" (or "watch" with an actionable warning). Each choice is
+one button the operator can press. "action" must be exactly one of:
+  retry       start the guarded update again (only when the blocker list is empty or cleared)
+  quarantine  move stale .hermes-update* markers into backups/update-state-quarantine/ (safe)
+  verify      run `hermes-update-guard verify` and show its verdict
+  open_log    open the update log
+  stop        do nothing; leave the state as it is
+Put the most useful action first and at most one "retry". "label" is a short imperative (<= 24 chars),
+"why" is one sentence (<= 90 chars).
+
+tuning: optional fine-tune for the NEXT run, only when the state justifies it:
+  keep           0|1|2|3|5|10   how many old restore points to keep (0 = all)
+  no_secrets     true|false     skip .env and auth.json in the backup (makes the restore point PARTIAL)
+  close_desktop  true|false     close the Hermes desktop app before the update (needed while it is RUNNING)
+Use null for anything you are not changing. Never suggest no_secrets merely to go faster.
+
+Answer with this JSON shape and nothing else:
+{"verdict":"clear|watch|stop","headline":"<one line, <=80 chars>","notes":["<=120 chars"],"choices":[{"action":"...","label":"...","why":"..."}],"tuning":{"keep":null,"no_secrets":null,"close_desktop":null}}"""
+
+
+# ----------------------------------------------------------------------------- paths
+
+
+def state_dir() -> Path:
+    return Path(os.environ.get("OMARCHY_GUARD_STATE_DIR") or (Path.home() / ".local/state/omarchy-guard"))
+
+
+def hermes_home() -> Path:
+    raw = os.environ.get("OMARCHY_GUARD_HERMES_HOME") or os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")
+    return Path(raw).expanduser()
+
+
+def reviewer_file() -> Path:
+    return state_dir() / "overseer.json"
+
+
+def tuning_file() -> Path:
+    return state_dir() / "tuning.json"
+
+
+def run_file() -> Path:
+    return hermes_home() / "backups" / "guard-run.json"
+
+
+def write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def read_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+# ----------------------------------------------------------------------------- tuning
+
+
+def load_tuning() -> dict:
+    raw = read_json(tuning_file())
+    tuning = dict(DEFAULT_TUNING)
+    if raw.get("keep") in KEEP_CHOICES:
+        tuning["keep"] = raw["keep"]
+    for key in ("no_secrets", "close_desktop"):
+        if isinstance(raw.get(key), bool):
+            tuning[key] = raw[key]
+    return tuning
+
+
+def save_tuning(tuning: dict) -> dict:
+    clean = {
+        "keep": tuning["keep"] if tuning.get("keep") in KEEP_CHOICES else 0,
+        "no_secrets": bool(tuning.get("no_secrets", False)),
+        "close_desktop": bool(tuning.get("close_desktop", True)),
+    }
+    write_json(tuning_file(), clean)
+    return clean
+
+
+# ----------------------------------------------------------------------------- inputs
+
+
+def clean_text(value, limit: int) -> str:
+    if value is None:
+        return ""
+    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", str(value))
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:limit]
+
+
+def guard_brief() -> dict:
+    """`hermes-update-guard overseer --json` — the guard's own measured brief."""
+    binary = os.environ.get("OMARCHY_GUARD_BIN") or "hermes-update-guard"
+    try:
+        proc = subprocess.run([binary, "overseer", "--json"], capture_output=True, text=True, timeout=25)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"error": f"{type(exc).__name__}: the guard did not answer"}
+    if proc.returncode != 0:
+        return {"error": f"overseer exit {proc.returncode}", "stderr": clean_text(proc.stderr, 300)}
+    try:
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {"error": "overseer printed no JSON"}
+
+
+def run_state() -> dict:
+    raw = read_json(run_file())
+    if not raw:
+        return {"present": False}
+    stages = []
+    for stage in raw.get("stages") or []:
+        if isinstance(stage, dict):
+            stages.append({
+                "name": clean_text(stage.get("name"), 20),
+                "state": clean_text(stage.get("state"), 12),
+                "started_at": clean_text(stage.get("started_at"), 30),
+                "finished_at": clean_text(stage.get("finished_at"), 30),
+            })
+    return {
+        "present": True,
+        "version": clean_text(raw.get("version"), 20),
+        "run_id": clean_text(raw.get("run_id"), 30),
+        "started_at": clean_text(raw.get("started_at"), 30),
+        "updated_at": clean_text(raw.get("updated_at"), 30),
+        "finished_at": clean_text(raw.get("finished_at"), 30) or None,
+        "exit_code": raw.get("exit_code"),
+        "guard_pid": raw.get("guard_pid"),
+        "stages": stages,
+        "blockers": [clean_text(b, 140) for b in (raw.get("blockers") or [])][:8],
+        "warnings": [clean_text(w, 140) for w in (raw.get("warnings") or [])][:8],
+        "profiles": len(raw.get("profiles") or []),
+    }
+
+
+def log_tail(log_path: str | None) -> str:
+    candidates = []
+    if log_path:
+        candidates.append(Path(str(log_path)))
+    candidates.append(hermes_home() / "backups" / "guard-update.log")
+    for path in candidates:
+        try:
+            if path.is_file():
+                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+                return "\n".join(clean_text(line, 200) for line in lines[-MAX_LOG_LINES:])
+        except OSError:
+            continue
+    return ""
+
+
+def build_context(trigger: str) -> dict:
+    run = run_state()
+    log_path = None
+    try:
+        raw = read_json(run_file())
+        log_path = raw.get("log_path") if isinstance(raw.get("log_path"), str) else None
+    except OSError:
+        pass
+    return {
+        "trigger": trigger,
+        "now_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "guard_brief": guard_brief(),
+        "run": run,
+        "log_tail": log_tail(log_path),
+        "tuning": load_tuning(),
+    }
+
+
+# ----------------------------------------------------------------------------- model
+
+
+def api_key() -> str:
+    env = (os.environ.get("OPENROUTER_API_KEY") or "").strip()
+    if env:
+        return env
+    home = hermes_home()
+    # One profile's key, named explicitly — never the whole fleet's .env files.
+    profile = (os.environ.get("HERMES_PROFILE") or "mcpvot").strip()
+    candidates = [home / "profiles" / profile / ".env", home / ".env"]
+    for path in candidates:
+        try:
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("OPENROUTER_API_KEY="):
+                    value = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    if value:
+                        return value
+        except OSError:
+            continue
+    return ""
+
+
+def call_model(messages: list[dict], model: str, endpoint: str, key: str) -> str:
+    body = {"model": model, "messages": messages, "temperature": 0.2, "max_tokens": 900}
+    headers = {"Content-Type": "application/json", "HTTP-Referer": "https://github.com/MCPVOT/omarchy-hermes-guard",
+               "X-Title": PLUGIN}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    payload = json.dumps(body).encode("utf-8")
+    request = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
+    with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:
+        raw = response.read(200_000).decode("utf-8", "replace")
+    data = json.loads(raw)
+    choices = data.get("choices") or []
+    if not choices:
+        raise ValueError("no choices in the response")
+    message = choices[0].get("message") or {}
+    content = message.get("content")
+    if isinstance(content, list):  # some providers stream parts
+        content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+    if not isinstance(content, str) or not content.strip():
+        # A reasoning model can spend the whole budget thinking and send content: null or "".
+        # Its `reasoning` text still carries the JSON when it got as far as answering.
+        reasoning = message.get("reasoning") or message.get("reasoning_content")
+        if isinstance(reasoning, str) and reasoning.strip():
+            content = reasoning
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("empty message")
+    return content
+
+
+# ----------------------------------------------------------------------------- answer
+
+
+def extract_json(text: str) -> dict:
+    """The model was told 'JSON only'; still tolerate a fence or prose around it."""
+    stripped = text.strip()
+    stripped = re.sub(r"^```[a-zA-Z]*\s*", "", stripped)
+    stripped = re.sub(r"\s*```$", "", stripped)
+    start, end = stripped.find("{"), stripped.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("no JSON object in the answer")
+    data = json.loads(stripped[start:end + 1])
+    if not isinstance(data, dict):
+        raise ValueError("not an object")
+    return data
+
+
+def validate(data: dict) -> dict:
+    verdict = data.get("verdict") if data.get("verdict") in VERDICTS else "watch"
+    notes = [clean_text(n, 140) for n in (data.get("notes") or []) if clean_text(n, 140)][:4]
+
+    choices = []
+    for choice in (data.get("choices") or [])[:3]:
+        if not isinstance(choice, dict):
+            continue
+        action = choice.get("action")
+        if action not in ACTIONS:
+            continue
+        if action == "retry" and any(c["action"] == "retry" for c in choices):
+            continue
+        choices.append({
+            "action": action,
+            "label": clean_text(choice.get("label"), 30) or action,
+            "why": clean_text(choice.get("why"), 100),
+        })
+    if verdict != "stop":
+        # The guard's own rule: a run in progress is watched, not decided.
+        if verdict == "watch" and not notes:
+            choices = []
+    tuning = {}
+    raw_tuning = data.get("tuning") if isinstance(data.get("tuning"), dict) else {}
+    if isinstance(raw_tuning.get("keep"), int) and raw_tuning["keep"] in KEEP_CHOICES:
+        tuning["keep"] = raw_tuning["keep"]
+    for key in ("no_secrets", "close_desktop"):
+        if isinstance(raw_tuning.get(key), bool):
+            tuning[key] = raw_tuning[key]
+    return {
+        "verdict": verdict,
+        "headline": clean_text(data.get("headline"), 90) or "no headline",
+        "notes": notes,
+        "choices": choices,
+        "tuning": tuning,
+    }
+
+
+# ----------------------------------------------------------------------------- commands
+
+
+def cmd_review(trigger: str, print_prompt: bool = False) -> int:
+    context = build_context(trigger)
+    context_json = json.dumps(context, ensure_ascii=False)
+    if len(context_json) > MAX_BODY:
+        context.pop("log_tail", None)
+        context_json = json.dumps(context, ensure_ascii=False)[:MAX_BODY]
+
+    model = os.environ.get("OMARCHY_GUARD_MODEL") or DEFAULT_MODEL
+    endpoint = os.environ.get("OMARCHY_GUARD_ENDPOINT") or DEFAULT_ENDPOINT
+    if print_prompt:
+        print(json.dumps({"model": model, "endpoint": endpoint, "messages": [
+            {"role": "system", "content": SYSTEM},
+            {"role": "user", "content": context_json},
+        ]}, indent=2))
+        return 0
+
+    base = {"at": int(time.time()), "trigger": trigger, "model": model, "state": "ok"}
+    key = api_key()
+    if not key and endpoint == DEFAULT_ENDPOINT:
+        write_json(reviewer_file(), {**base, "verdict": "unknown", "headline": "no model key",
+                                     "error": "OPENROUTER_API_KEY not found", "notes": [], "choices": [], "tuning": {}})
+        return 1
+
+    messages = [
+        {"role": "system", "content": SYSTEM},
+        {"role": "user", "content": context_json},
+    ]
+    try:
+        answer = call_model(messages, model, endpoint, key)
+        try:
+            result = validate(extract_json(answer))
+        except ValueError:
+            # One more try, told plainly: a reasoning model sometimes narrates the state and
+            # forgets the object. A second malformed answer is reported, not looped on.
+            answer = call_model(messages + [
+                {"role": "assistant", "content": answer[:2000]},
+                {"role": "user", "content": "Return ONLY the JSON object described in the system message, nothing else."},
+            ], model, endpoint, key)
+            result = validate(extract_json(answer))
+        write_json(reviewer_file(), {**base, **result})
+        return 0
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError) as exc:
+        message = clean_text(exc, 160)
+        write_json(reviewer_file(), {**base, "state": "error", "verdict": "unknown",
+                                     "headline": "overseer unreachable", "error": message,
+                                     "notes": [], "choices": [], "tuning": {}})
+        return 1
+
+
+def cmd_tune(pairs: list[str]) -> int:
+    tuning = load_tuning()
+    for pair in pairs:
+        if "=" not in pair:
+            continue
+        key, raw = pair.split("=", 1)
+        key = key.strip()
+        raw = raw.strip().lower()
+        if key == "keep":
+            try:
+                value = int(raw)
+            except ValueError:
+                continue
+            if value in KEEP_CHOICES:
+                tuning["keep"] = value
+        elif key in ("no_secrets", "close_desktop"):
+            tuning[key] = raw in ("1", "true", "yes", "on")
+    print(json.dumps(save_tuning(tuning)))
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="overseer.py")
+    parser.add_argument("command", nargs="?", default="review")
+    parser.add_argument("values", nargs="*")
+    parser.add_argument("--trigger", default="manual")
+    parser.add_argument("--print-prompt", action="store_true")
+    args = parser.parse_args()
+
+    if args.command == "review":
+        return cmd_review(args.trigger, print_prompt=args.print_prompt)
+    if args.command == "tune":
+        return cmd_tune(args.values)
+    if args.command == "show":
+        print(json.dumps(read_json(reviewer_file()), indent=2))
+        return 0
+    if args.command == "tuning":
+        print(json.dumps(load_tuning()))
+        return 0
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
