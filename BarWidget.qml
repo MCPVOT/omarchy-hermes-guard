@@ -492,7 +492,7 @@ BarWidget {
               height: 3
               radius: 1.5
               color: root.stageColor(modelData.state)
-              opacity: modelData.state === "active" && !root.stalled ? fade : 1
+              opacity: 1
 
               SequentialAnimation on opacity {
                 running: modelData.state === "active" && !root.stalled
