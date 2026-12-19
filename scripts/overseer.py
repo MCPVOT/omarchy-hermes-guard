@@ -300,14 +300,21 @@ def call_model(messages: list[dict], model: str, endpoint: str, key: str) -> str
 
 
 def extract_json(text: str) -> dict:
-    """The model was told 'JSON only'; still tolerate a fence or prose around it."""
+    """The model was told 'JSON only'; still tolerate a fence, prose or a trailing second object.
+
+    Decode the FIRST complete object instead of slicing from the first `{` to the last `}`:
+    a reply that appends `{...}\n{...}` used to fail with `Extra data: line 2 column 1`.
+    """
     stripped = text.strip()
     stripped = re.sub(r"^```[a-zA-Z]*\s*", "", stripped)
     stripped = re.sub(r"\s*```$", "", stripped)
-    start, end = stripped.find("{"), stripped.rfind("}")
-    if start < 0 or end <= start:
+    start = stripped.find("{")
+    if start < 0:
         raise ValueError("no JSON object in the answer")
-    data = json.loads(stripped[start:end + 1])
+    try:
+        data, _ = json.JSONDecoder().raw_decode(stripped, start)
+    except ValueError as exc:
+        raise ValueError(f"malformed JSON object: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError("not an object")
     return data
@@ -397,8 +404,10 @@ def cmd_review(trigger: str, print_prompt: bool = False) -> int:
         return 0
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError) as exc:
         message = clean_text(exc, 160)
+        unreachable = not isinstance(exc, ValueError)
         write_json(reviewer_file(), {**base, "state": "error", "verdict": "unknown",
-                                     "headline": "overseer unreachable", "error": message,
+                                     "headline": "overseer unreachable" if unreachable else "overseer answer unreadable",
+                                     "error": message,
                                      "notes": [], "choices": [], "tuning": {}})
         return 1
 
