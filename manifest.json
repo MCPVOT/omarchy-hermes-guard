@@ -27,7 +27,8 @@
       "stateFile": "~/.hermes/backups/guard-run.json",
       "overseerFile": "~/.local/state/omarchy-guard/overseer.json",
       "tuningFile": "~/.local/state/omarchy-guard/tuning.json",
-      "guardBinary": "hermes-update-guard"
+      "guardBinary": "hermes-update-guard",
+      "harnessFile": "~/.local/state/omarchy-guard/harness.json"
     },
     "schema": [
       {
@@ -43,6 +44,13 @@
         "label": "Overseer reading",
         "defaultValue": "~/.local/state/omarchy-guard/overseer.json",
         "description": "Written by scripts/overseer.py after DeepSeek reviews the state."
+      },
+      {
+        "key": "harnessFile",
+        "type": "path",
+        "label": "Hermes harness reading",
+        "defaultValue": "~/.local/state/omarchy-guard/harness.json",
+        "description": "Written by scripts/harness.py after the Hermes Agent harness supervises the run and applies safe fixes."
       },
       {
         "key": "tuningFile",

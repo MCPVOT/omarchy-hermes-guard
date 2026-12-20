@@ -48,7 +48,7 @@ PLUGIN = "omarchy-hermes-guard"
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 DEFAULT_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
 VERDICTS = ("clear", "watch", "stop")
-ACTIONS = ("retry", "quarantine", "verify", "open_log", "stop")
+ACTIONS = ("retry", "quarantine", "verify", "open_log", "harness", "stop")
 KEEP_CHOICES = (0, 1, 2, 3, 5, 10)
 MAX_BODY = 24_000          # bytes of state we are willing to send
 MAX_LOG_LINES = 24
@@ -85,8 +85,10 @@ one button the operator can press. "action" must be exactly one of:
   retry       start the guarded update again (only when the blocker list is empty or cleared)
   quarantine  move stale .hermes-update* markers into backups/update-state-quarantine/ (safe)
   verify      run `hermes-update-guard verify` and show its verdict
+  harness     start the Hermes Agent harness overseer to supervise the run and apply safe fixes itself
   open_log    open the update log
   stop        do nothing; leave the state as it is
+Choose "harness" when the failure needs diagnosis and a safe repair rather than just a re-check.
 Put the most useful action first and at most one "retry". "label" is a short imperative (<= 24 chars),
 "why" is one sentence (<= 90 chars).
 

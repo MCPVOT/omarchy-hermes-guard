@@ -23,10 +23,12 @@ BarWidget {
   readonly property string homeDir: Quickshell.env("HOME")
   property string stateFile: root.expand(setting("stateFile", "~/.hermes/backups/guard-run.json"))
   property string overseerFile: root.expand(setting("overseerFile", "~/.local/state/omarchy-guard/overseer.json"))
+  property string harnessFile: root.expand(setting("harnessFile", "~/.local/state/omarchy-guard/harness.json"))
   property string tuningFile: root.expand(setting("tuningFile", "~/.local/state/omarchy-guard/tuning.json"))
   property string guardBin: String(setting("guardBinary", "hermes-update-guard"))
   readonly property string pluginDir: String(Qt.resolvedUrl(".")).replace(/^file:\/\//, "")
   readonly property string bridge: root.pluginDir + "scripts/overseer.py"
+  readonly property string harnessBridge: root.pluginDir + "scripts/harness.py"
 
   readonly property color cyan: "#22c7d8"
   readonly property color green: "#7fb34a"
@@ -39,8 +41,10 @@ BarWidget {
   property bool opened: false
   property var runDoc: ({})
   property var overseer: ({})
+  property var harness: ({})
   property var tuning: ({ keep: 0, no_secrets: false, close_desktop: true })
   property bool overseerBusy: false
+  property bool harnessBusy: false
   property bool actionBusy: false
   property bool tuningBusy: false
   property string verifyLine: ""
@@ -145,6 +149,15 @@ BarWidget {
   readonly property bool choicesStale: root.phase === "running"
   readonly property string overseerAge: root.ageOf(root.overseer && root.overseer.at)
 
+  readonly property string harnessStatus: String((root.harness || {}).status || "")
+  readonly property color harnessColor: root.harnessStatus === "clear" || root.harnessStatus === "fixed" || root.harnessStatus === "verified" || root.harnessStatus === "ok" ? root.green
+    : root.harnessStatus === "blocked" || root.harnessStatus === "failed" || root.harnessStatus === "error" ? root.red
+    : root.harnessStatus === "watching" ? root.amber
+    : root.dim
+  readonly property string harnessAge: root.ageOf(root.harness && root.harness.at)
+  readonly property var harnessNotes: (root.harness && root.harness.notes) ? root.harness.notes : []
+  readonly property var harnessActions: (root.harness && root.harness.actions) ? root.harness.actions : []
+
   function ageOf(raw) {
     var sec = Number(raw)
     if (!raw || isNaN(sec) || sec <= 0) return ""
@@ -194,6 +207,15 @@ BarWidget {
   }
 
   FileView {
+    id: harnessWatcher
+    path: root.harnessFile
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onTextChanged: root.applyHarness(text())
+  }
+
+  FileView {
     id: tuningWatcher
     path: root.tuningFile
     watchChanges: true
@@ -220,12 +242,18 @@ BarWidget {
     if (before !== after && (after === "pass" || after === "fail")) {
       root.readLog()
       root.kickOverseer("finished")
+      if (after === "fail") root.kickHarness("finished")
     }
   }
 
   function applyOverseer(raw) {
     if (!raw || String(raw).trim() === "") { root.overseer = ({}); return }
     try { root.overseer = JSON.parse(raw) } catch (e) { root.overseer = ({}) }
+  }
+
+  function applyHarness(raw) {
+    if (!raw || String(raw).trim() === "") { root.harness = ({}); return }
+    try { root.harness = JSON.parse(raw) } catch (e) { root.harness = ({}) }
   }
 
   function applyTuning(raw) {
@@ -278,6 +306,18 @@ BarWidget {
     onExited: function(code) {
       root.overseerBusy = false
       overseerWatcher.reload()
+    }
+  }
+
+  Process {
+    id: harnessProcess
+    running: false
+    command: []
+    onRunningChanged: root.harnessBusy = running
+    onExited: function(code) {
+      root.harnessBusy = false
+      harnessWatcher.reload()
+      runFile.reload()
     }
   }
 
@@ -344,6 +384,12 @@ BarWidget {
     overseerProcess.running = true
   }
 
+  function kickHarness(trigger) {
+    if (harnessProcess.running) return
+    harnessProcess.command = ["python3", root.harnessBridge, "run", "--trigger", trigger]
+    harnessProcess.running = true
+  }
+
   function openDashboard() {
     if (dashboardProcess.running) return
     dashboardProcess.command = [root.guardBin, "dashboard"]
@@ -361,7 +407,9 @@ BarWidget {
     startProcess.running = true
     root.startedOnce = true
     root.verifyLine = ""
+    root.openDashboard()
     root.kickOverseer("start")
+    root.kickHarness("start")
   }
 
   // The model answers with an action id; the command is ours.
@@ -379,6 +427,10 @@ BarWidget {
     if (action === "open_log") {
       actionProcess.command = ["xdg-open", root.logPath]
       actionProcess.running = true
+      return
+    }
+    if (action === "harness") {
+      root.kickHarness("manual")
       return
     }
     if (action === "quarantine") {
@@ -451,6 +503,7 @@ BarWidget {
     function open(): string { root.togglePanel(true); return "open" }
     function close(): string { root.opened = false; return "closed" }
     function review(): string { root.kickOverseer("manual"); return "asked" }
+    function harness(): string { root.kickHarness("manual"); return "asked" }
     // A hotkey can start the same guarded update the START button does.
     function launch(): string { root.startUpdate(); return root.phase === "running" ? "running" : "started" }
     function dashboard(): string { root.openDashboard(); return "opened" }
@@ -461,6 +514,10 @@ BarWidget {
         overseerBusy: root.overseerBusy,
         actionRunning: actionProcess.running,
         overseerRunning: overseerProcess.running,
+        harnessBusy: root.harnessBusy,
+        harnessRunning: harnessProcess.running,
+        harnessStatus: root.harnessStatus,
+        harnessAge: root.harnessAge,
         reverify: (root.runDoc || {}).reverify || null,
         reverifyText: root.reverifyText,
         exit_code: (root.runDoc || {}).exit_code
@@ -474,6 +531,7 @@ BarWidget {
     if (next) {
       runFile.reload()
       overseerWatcher.reload()
+      harnessWatcher.reload()
       tuningWatcher.reload()
       if (root.phase === "pass") root.verifyLine = ""
       root.readLog()
@@ -592,7 +650,7 @@ BarWidget {
 
         Button {
           id: startButton
-          width: parent.width - askButton.width - dashButton.width - Style.space(12)
+          width: parent.width - askButton.width - dashButton.width - harnessButton.width - Style.space(18)
           horizontalPadding: 12
           verticalPadding: 8
           bordered: true
@@ -628,6 +686,18 @@ BarWidget {
           accent: root.cyan
           tooltipText: "Open the Hermes Update Guard dashboard window (hermes-update-guard dashboard)"
           onClicked: root.openDashboard()
+        }
+
+        Button {
+          id: harnessButton
+          horizontalPadding: 10
+          verticalPadding: 8
+          bordered: true
+          text: root.harnessBusy ? "\u2026" : "HARNESS"
+          foreground: root.harnessBusy ? root.amber : root.ink
+          accent: root.cyan
+          tooltipText: "Ask the Hermes Agent harness to supervise this run and apply safe fixes (scripts/harness.py)"
+          onClicked: root.kickHarness("manual")
         }
       }
 
@@ -732,6 +802,72 @@ BarWidget {
             accent: root.cyan
             tooltipText: String(modelData.why || "")
             onClicked: root.applyChoice(modelData)
+          }
+        }
+      }
+
+      // --- hermes harness -----------------------------------------------------
+      Rectangle {
+        width: parent.width
+        height: 1
+        color: Commons.Color.popups.border
+        opacity: 0.5
+        visible: root.harnessBusy || root.harnessStatus !== ""
+      }
+
+      Row {
+        width: parent.width
+        spacing: Style.space(6)
+        visible: root.harnessBusy || root.harnessStatus !== ""
+
+        Text {
+          textFormat: Text.PlainText
+          text: "HARNESS \u00B7 HERMES"
+          color: root.faint
+          font.family: Style.font.family
+          font.pixelSize: Style.font.bodySmall
+          font.letterSpacing: 1.0
+          font.weight: Font.DemiBold
+        }
+        Text {
+          textFormat: Text.PlainText
+          text: root.harnessBusy ? "supervising\u2026"
+            : root.harnessStatus + (root.harnessAge !== "" ? " \u00B7 " + root.harnessAge : "")
+          color: root.harnessBusy ? root.cyan : root.harnessColor
+          font.family: Style.font.family
+          font.pixelSize: Style.font.bodySmall
+          font.weight: Font.DemiBold
+        }
+      }
+
+      Text {
+        width: parent.width
+        visible: root.harnessBusy || root.harnessStatus !== ""
+        textFormat: Text.PlainText
+        text: root.harnessBusy
+          ? "The Hermes harness is supervising and can run safe repairs."
+          : (root.harness && root.harness.headline) ? String(root.harness.headline) : "no harness reading yet"
+        color: root.harnessBusy ? root.faint : root.ink
+        font.family: Style.font.family
+        font.pixelSize: Style.font.body
+        wrapMode: Text.WordWrap
+      }
+
+      Column {
+        width: parent.width
+        spacing: Style.space(2)
+        visible: (root.harnessNotes.length > 0 || root.harnessActions.length > 0) && !root.harnessBusy
+
+        Repeater {
+          model: root.harnessActions.slice(0, 4).concat(root.harnessNotes)
+          Text {
+            width: parent.width
+            textFormat: Text.PlainText
+            text: "\u00B7 " + modelData
+            color: root.faint
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+            wrapMode: Text.WordWrap
           }
         }
       }
