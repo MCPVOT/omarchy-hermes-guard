@@ -50,6 +50,7 @@ A click (or `omarchy-shell mcpvot.guard toggle`) opens the card:
   animations are off)
 - **START** — runs `hermes-update-guard update --detached`, plus the flags the TUNE row sets
 - **ASK** — re-reads the state through the overseer right now
+- **DASH** — opens the `hermes-update-guard dashboard` watch window (same viewer the guard opens on update)
 - **blocker line** — the first blocker (red), the first warning (amber), or the last `verify` output
 - **OVERSEER · DEEPSEEK** — verdict (`clear` / `watch` / `stop` / `unknown`) with the age of the
   reading, a one-line headline, up to four notes, and — when the verdict is `stop` — up to three
@@ -146,6 +147,8 @@ and a 2.5 s re-read of the two JSON files while a run is live.
 omarchy-shell mcpvot.guard toggle     # open/close the card
 omarchy-shell mcpvot.guard launch     # the START button, for a Hyprland keybind
 omarchy-shell mcpvot.guard review     # ASK — a fresh reading
+omarchy-shell mcpvot.guard dashboard  # DASH — open the guard dashboard window
+omarchy-shell mcpvot.guard state      # JSON: phase, verifyLine, overseer/action state
 ```
 
 ```conf

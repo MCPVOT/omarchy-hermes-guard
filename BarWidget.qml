@@ -28,12 +28,12 @@ BarWidget {
   readonly property string pluginDir: String(Qt.resolvedUrl(".")).replace(/^file:\/\//, "")
   readonly property string bridge: root.pluginDir + "scripts/overseer.py"
 
-  readonly property color cyan: "#00e5ff"
-  readonly property color green: "#00ff9c"
-  readonly property color amber: "#ffb454"
-  readonly property color red: "#ff6b6b"
-  readonly property color dim: "#3f5a50"
-  readonly property color ink: root.bar ? root.bar.foreground : "#e5e7eb"
+  readonly property color cyan: "#22c7d8"
+  readonly property color green: "#7fb34a"
+  readonly property color amber: "#c9a548"
+  readonly property color red: "#d9533f"
+  readonly property color dim: "#566b7b"
+  readonly property color ink: root.bar ? root.bar.foreground : "#a8bac8"
   readonly property color faint: Qt.darker(ink, 1.7)
 
   property bool opened: false
@@ -154,6 +154,11 @@ BarWidget {
     return Math.round(s / 3600) + " h ago"
   }
 
+  readonly property string logLabel: {
+    var doc = root.runDoc || {}
+    return (doc.reverify && doc.reverify.passed === true) ? "LOG TAIL · pre-reverify" : "LOG TAIL"
+  }
+
   readonly property string logPath: {
     var doc = root.runDoc || {}
     return doc.log_path ? String(doc.log_path) : (root.homeDir + "/.hermes/backups/guard-update.log")
@@ -200,6 +205,9 @@ BarWidget {
     root.runDoc = parsed
     root.lastChangeSec = Date.now() / 1000
     var after = root.phase
+    // A command-line verify failure from an older run is history once the run is
+    // verified again (or a new run starts): do not keep rendering it under the card.
+    if (after === "pass" || after === "running") root.verifyLine = ""
     if (before !== after && (after === "pass" || after === "fail")) {
       root.readLog()
       root.kickOverseer("finished")
@@ -298,6 +306,11 @@ BarWidget {
   }
 
   Process {
+    id: dashboardProcess
+    command: []
+  }
+
+  Process {
     id: logProcess
     running: false
     command: []
@@ -320,6 +333,12 @@ BarWidget {
     if (overseerProcess.running) return
     overseerProcess.command = ["python3", root.bridge, "review", "--trigger", trigger]
     overseerProcess.running = true
+  }
+
+  function openDashboard() {
+    if (dashboardProcess.running) return
+    dashboardProcess.command = [root.guardBin, "dashboard"]
+    dashboardProcess.running = true
   }
 
   function startUpdate() {
@@ -425,6 +444,18 @@ BarWidget {
     function review(): string { root.kickOverseer("manual"); return "asked" }
     // A hotkey can start the same guarded update the START button does.
     function launch(): string { root.startUpdate(); return root.phase === "running" ? "running" : "started" }
+    function dashboard(): string { root.openDashboard(); return "opened" }
+    function state(): string {
+      return JSON.stringify({
+        phase: root.phase,
+        verifyLine: root.verifyLine,
+        overseerBusy: root.overseerBusy,
+        actionRunning: actionProcess.running,
+        overseerRunning: overseerProcess.running,
+        reverify: (root.runDoc || {}).reverify || null,
+        exit_code: (root.runDoc || {}).exit_code
+      })
+    }
   }
 
   function togglePanel(force) {
@@ -434,6 +465,7 @@ BarWidget {
       runFile.reload()
       overseerWatcher.reload()
       tuningWatcher.reload()
+      if (root.phase === "pass") root.verifyLine = ""
       root.readLog()
     }
   }
@@ -538,7 +570,7 @@ BarWidget {
 
         Button {
           id: startButton
-          width: parent.width - askButton.width - Style.space(6)
+          width: parent.width - askButton.width - dashButton.width - Style.space(12)
           horizontalPadding: 12
           verticalPadding: 8
           bordered: true
@@ -562,6 +594,18 @@ BarWidget {
           accent: root.cyan
           tooltipText: "Ask the DeepSeek overseer to read the state now"
           onClicked: root.kickOverseer("manual")
+        }
+
+        Button {
+          id: dashButton
+          horizontalPadding: 10
+          verticalPadding: 8
+          bordered: true
+          text: "DASH"
+          foreground: root.ink
+          accent: root.cyan
+          tooltipText: "Open the Hermes Update Guard dashboard window (hermes-update-guard dashboard)"
+          onClicked: root.openDashboard()
         }
       }
 
@@ -731,6 +775,18 @@ BarWidget {
       }
 
       // --- log tail -----------------------------------------------------------
+      Text {
+        width: parent.width
+        visible: root.logTail !== ""
+        textFormat: Text.PlainText
+        text: root.logLabel
+        color: root.faint
+        font.family: Style.font.family
+        font.pixelSize: Style.font.bodySmall
+        font.letterSpacing: 1.0
+        font.weight: Font.DemiBold
+      }
+
       Text {
         width: parent.width
         visible: root.logTail !== ""
