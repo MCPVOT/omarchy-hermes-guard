@@ -318,6 +318,16 @@ BarWidget {
   }
 
   Process {
+    id: jobProcess
+    running: false
+    command: []
+    onExited: function(code) {
+      runFile.reload()
+      harnessWatcher.reload()
+    }
+  }
+
+  Process {
     id: harnessProcess
     running: false
     command: []
@@ -512,6 +522,15 @@ BarWidget {
     function close(): string { root.opened = false; return "closed" }
     function review(): string { root.kickOverseer("manual"); return "asked" }
     function harness(): string { root.kickHarness("manual"); return "asked" }
+    function job(name): string {
+      var j = String(name || "")
+      if (!/^[a-z]+$/.test(j)) return "unknown-job"
+      var p = jobProcess
+      if (p.running) return "busy"
+      p.command = ["python3", root.harnessBridge, "run", "--job", j]
+      p.running = true
+      return "started:" + j
+    }
     // A hotkey can start the same guarded update the START button does.
     function launch(): string { root.startUpdate(); return root.phase === "running" ? "running" : "started" }
     function dashboard(): string { root.openDashboard(); return "opened" }
