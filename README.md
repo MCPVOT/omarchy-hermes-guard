@@ -60,7 +60,36 @@ A click (or `omarchy-shell mcpvot.guard toggle`) opens the card:
 - **HARNESS · HERMES** — status (`clear` / `watching` / `fixed` / `blocked`), age, headline, actions taken and notes from the Hermes harness overseer
 - **log tail** — the last four lines of `guard-update.log`, trimmed to fit
 
-## The Hermes harness
+### Generic job framework
+
+`scripts/harness.py run --job <name>` runs a job-specific Hermes Agent turn with its own prompt,
+policy, statuses, turn/budget limits, context collector, lock (`harness.lock`) and log
+(`harness.log`). `guard` (default) writes `harness.json`; other jobs write `harness-<job>.json`.
+`guard` remains the widget/dashboard contract; all jobs are read-only unless their prompt says
+`safe-fix`, and each has an explicit safety policy.
+
+| job | policy | what it does |
+|---|---|---|
+| `guard` | safe-fix | supervise a guarded update; verify/quarantine/bless-drift/repair/retry once (default; widget triggers) |
+| `health` | safe-fix | system doctor: failed units, fans/thermal, disk, plugins/QML, guard drift, gateway |
+| `logs` | read-only | nightly log digest: recurring warnings/errors across profiles, new vs noise, suggested fixes |
+| `kernel` | read-only | kernel-update postflight: EC module vermagic/load, fan curve, thermal guard |
+| `backup` | safe-fix (refresh only) | verify omarchy-custom archive + guard restore point manifest; refresh stale backup |
+| `fleet` | read-only | Hermes fleet doctor: context health, dup rows, unknown/queued admissions, scratch bloat |
+| `omarchy` | read-only | Omarchy bar/plugin doctor: validate plugins, shell JSON/layout, QML warnings |
+| `ci` | read-only | repo vs origin, open PR checks, installed binary vs repo version |
+| `security` | read-only | SSH config, listening ports, sensitive file perms; never prints secrets |
+| `ask` | read-only | answer a question (`--query "..."`) with read-only exploration |
+| `tune` | read-only | analyze `fine-tune.jsonl` trends, propose concrete code/config fixes |
+
+```bash
+python3 scripts/harness.py jobs                         # list jobs
+python3 scripts/harness.py run --job health             # system doctor
+python3 scripts/harness.py run --job ask --query "why is disk usage growing?"
+python3 scripts/harness.py show --job health            # last JSON result
+```
+
+### The Hermes harness
 
 The DeepSeek overseer only reads and offers buttons. The **Hermes harness** is a real Hermes Agent
 turn with tools and a bounded budget (`scripts/harness.py`):

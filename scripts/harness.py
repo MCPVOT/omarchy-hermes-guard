@@ -1,34 +1,40 @@
 #!/usr/bin/env python3
-"""Hermes harness overseer bridge for omarchy-hermes-guard.
+"""Hermes Agent harness bridge for omarchy-hermes-guard — generic jobs framework.
 
-The DeepSeek overseer (scripts/overseer.py) only READS the guard state and offers the operator
-allowlisted buttons. This bridge runs the real Hermes Agent harness headlessly with tools and a
-bounded budget, so it can supervise a guarded update and FIX what it safely can:
+The DeepSeek overseer (scripts/overseer.py) only READS state and offers allowlisted buttons.
+This bridge runs a real Hermes Agent turn headlessly with the terminal toolset and a bounded
+budget, for a NAMED JOB, and writes a validated JSON verdict the widget / dashboard / CLI read:
 
-  1. build a compact brief: guard overseer --json, guard-run.json, recent log tail, tuning
-  2. run `hermes chat --query-file ... --oneshot --quiet --yolo --max-turns N --run-budget S`
-  3. parse the final JSON verdict from the agent's answer
-  4. write ONE file the widget and dashboard read:
-         ~/.local/state/omarchy-guard/harness.json
+  guard     supervise a guarded Hermes update and apply safe fixes (default; widget events)
+  health    system doctor: failed units, fans/thermal, disk, plugins/QML, guard drift
+  logs      nightly log digest: cluster recurring warnings/errors, new vs noise, suggest fixes
+  kernel    kernel-update postflight: ec_su_axb35 module/vermagic, fan curve, thermal guard
+  backup    backup verifier: omarchy-custom archive + latest guard restore point manifest
+  fleet     Hermes fleet doctor: context health, dup rows, unknown/queued admissions, scratch
+  omarchy   Omarchy bar/plugin doctor: validate plugins, shell/QML errors, layout sanity
+  ci        release/CI guardian: repo vs origin, open PR checks, installed binary vs repo
+  security  security audit: SSH config, listening ports, file perms, secret exposure (report-only)
+  ask       bar assistant: answer a question with read-only exploration (--query "...")
+  tune      self-tuning analyst: read fine-tune.jsonl trends and propose code/config fixes
 
-Safety rules live in the prompt (the same rules the guard skill carries): never run `hermes update`
-raw, never pass --force, never edit generated receipts/markers/guard-run.json to fake a pass, and
-never touch anything while a run is active. Fixes it may run itself are the safe guard subcommands
-(quarantine, verify, export -> diff -> bless for clearly intentional provider drift, low-risk
-local repairs) and at most one guarded retry after a fix.
+Each job carries its own prompt, policy (read-only / safe-fix), allowed statuses, turn/budget
+limits and context collector. Reviews are serialized by harness.lock; every run appends the raw
+agent output to harness.log. `guard` writes harness.json (widget/dashboard contract); other jobs
+write harness-<job>.json.
 
 Commands
-  harness.py run [--trigger start|finished|manual]
-  harness.py show
-  harness.py --print-prompt [--trigger ...]
+  harness.py run --job <name> [--trigger start|finished|manual] [--query TEXT] [--print-prompt]
+  harness.py show [--job <name>]
+  harness.py jobs
+  harness.py --print-prompt [--job guard] [--trigger start]
 
 Environment
   OMARCHY_GUARD_STATE_DIR      default ~/.local/state/omarchy-guard
   OMARCHY_GUARD_HERMES_HOME    default $HERMES_HOME or ~/.hermes
   OMARCHY_GUARD_BIN            default hermes-update-guard
-  OMARCHY_GUARD_HARNESS_BIN    default hermes (from PATH, else ~/.local/bin/hermes)
-  OMARCHY_GUARD_HARNESS_BUDGET seconds for the agent run (default 1500)
-  OMARCHY_GUARD_HARNESS_TURNS  max turns (default 40)
+  OMARCHY_GUARD_HARNESS_BIN    default hermes (PATH, else ~/.local/bin/hermes)
+  OMARCHY_GUARD_HARNESS_BUDGET seconds override
+  OMARCHY_GUARD_HARNESS_TURNS  max turns override
 """
 
 from __future__ import annotations
@@ -46,7 +52,7 @@ from pathlib import Path
 PLUGIN = "omarchy-hermes-guard"
 MAX_LOG_CHARS = 9000
 MAX_BODY = 26000
-ALLOWED_STATUS = ("clear", "watching", "fixed", "blocked")
+DEFAULT_STATUSES = ("ok", "warn", "fixed", "blocked")
 
 
 def state_dir() -> Path:
@@ -58,8 +64,8 @@ def hermes_home() -> Path:
     return Path(raw).expanduser()
 
 
-def harness_file() -> Path:
-    return state_dir() / "harness.json"
+def harness_file(job: str = "guard") -> Path:
+    return state_dir() / ("harness.json" if job == "guard" else f"harness-{job}.json")
 
 
 def log_file() -> Path:
@@ -94,6 +100,21 @@ def read_json(path: Path) -> dict | None:
         return None
 
 
+def read_text(path: Path, limit=20000) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")[:limit]
+    except OSError:
+        return ""
+
+
+def run_cmd(cmd: list[str], timeout=20, env=None, cwd=None) -> tuple[int, str]:
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env, cwd=cwd)
+        return p.returncode, ((p.stdout or "") + (p.stderr or "")).strip()
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 127, clean_text(exc, 200)
+
+
 def acquire_lock():
     """Serialize harness runs. True if file locking is unavailable; None if already running."""
     try:
@@ -126,12 +147,18 @@ def hermes_bin() -> str:
     return str(local) if local.exists() else "hermes"
 
 
+def guard_env() -> dict:
+    return {**os.environ, "HERMES_HOME": str(hermes_home())}
+
+
+# --------------------------------------------------------------------------- guard collectors
+
+
 def guard_brief() -> dict:
     try:
         proc = subprocess.run(
             [guard_bin(), "overseer", "--json"],
-            capture_output=True, text=True, timeout=50,
-            env={**os.environ, "HERMES_HOME": str(hermes_home())},
+            capture_output=True, text=True, timeout=50, env=guard_env(),
         )
     except subprocess.TimeoutExpired:
         return {"error": "guard brief timed out after 50s"}
@@ -185,7 +212,248 @@ def log_tail() -> str:
     return ""
 
 
-SYSTEM = """You are the HERMES HARNESS OVERSEER for hermes-update-guard on this host.
+def now_block() -> dict:
+    return {
+        "now_local": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "now_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+
+
+# --------------------------------------------------------------------------- common rules
+
+
+COMMON_RULES = """HARD SAFETY RULES (never break):
+- Respect POLICY below. A read-only job must not modify files, settings, services, packages or DBs —
+  only inspect and report. A safe-fix job may run only the whitelisted safe actions its prompt names.
+- Never print secrets (API keys, tokens, passwords, private keys, .env/auth.json contents). Never run
+  raw `hermes update` (only `hermes-update-guard update ...`) and never pass `--force`. Never edit
+  guard-run.json, update receipts, markers or logs to make a check pass. Never remove packages, change
+  SSH/auth/firewall/network settings, delete user data, or restart hermes-gateway unless explicitly
+  allowed below.
+- Every claim must come from a command you actually ran and its output. Use short timeouts and bounded
+  output (e.g. `timeout 20 ... | tail -40`); never run interactive commands; never write files outside
+  ~/.local/state.
+- Finish with ONE JSON object and nothing after it:
+  {"status":"<STATUSES>","headline":"<=110 chars","actions":["command -> result (<=160 chars)"],"notes":["<=180 chars"],"answer":"optional <=800 chars"}
+  Use "answer" only for an `ask` job (or a concise explanation for others when useful)."""
+
+
+# --------------------------------------------------------------------------- job context collectors
+
+
+def collect_guard(trigger: str, query: str) -> dict:
+    ctx = {
+        "trigger": trigger,
+        "hermes_home": str(hermes_home()),
+        "guard_bin": guard_bin(),
+        "tuning": read_json(tuning_file()) or {},
+        "guard_brief": guard_brief(),
+        "run": run_state(),
+        "log_tail": log_tail(),
+    }
+    if trigger == "start":
+        # 5 s of clock/order slack: the guard writes guard-run.json right after launch.
+        ctx["min_run_start_local"] = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - 5))
+    return ctx
+
+
+def collect_health(trigger: str, query: str) -> dict:
+    rc_u, out_u = run_cmd(["systemctl", "--user", "--failed", "--no-legend", "--plain"])
+    rc_s, out_s = run_cmd(["systemctl", "--failed", "--no-legend", "--plain"])
+    ec = Path("/sys/class/ec_su_axb35")
+    fans = {}
+    for f in ("fan1", "fan2", "fan3"):
+        if (ec / f / "mode").exists():
+            fans[f] = {
+                "mode": read_text(ec / f / "mode"),
+                "level": read_text(ec / f / "level"),
+                "rpm": read_text(ec / f / "rpm"),
+                "rampup": read_text(ec / f / "rampup_curve"),
+                "rampdown": read_text(ec / f / "rampdown_curve"),
+            }
+    ft_path = Path.home() / ".local/state/evox2/fine-tune.jsonl"
+    recent = []
+    for ln in read_text(ft_path, 200000).splitlines()[-5:]:
+        try:
+            recent.append(json.loads(ln))
+        except ValueError:
+            continue
+    tctl = read_int(Path("/sys/class/hwmon/hwmon4/temp1_input")) // 1000 or None
+    return {
+        "failed_user_units": [ln.split()[0] for ln in out_u.splitlines() if ln.strip()],
+        "failed_system_units": [ln.split()[0] for ln in out_s.splitlines() if ln.strip()],
+        "fine_tune_latest": read_text(Path.home() / ".local/state/evox2/fine-tune-latest.txt", 4000),
+        "fine_tune_recent": recent,
+        "ec_driver_present": (ec / "fan1" / "mode").exists(),
+        "fans": fans,
+        "ec_temp": read_text(ec / "temp1" / "temp"),
+        "tctl_c": tctl,
+        "thermal_timer": run_cmd(["systemctl", "--user", "is-active", "evox2-thermal-guard.timer"])[1],
+    }
+
+
+def read_int(path: Path):
+    try:
+        return int(path.read_text().strip())
+    except (OSError, ValueError):
+        return 0
+
+
+def collect_logs(trigger: str, query: str) -> dict:
+    logs = hermes_home() / "logs"
+    profiles = hermes_home() / "profiles"
+    return {
+        "log_dirs": [str(logs)] + [str(p / "logs") for p in sorted(profiles.iterdir()) if (p / "logs").is_dir()] if profiles.is_dir() else [str(logs)],
+        "guard_logdiff": read_text(hermes_home() / "backups" / "guard-logsignals-since.json", 4000),
+        "fine_tune_latest": read_text(Path.home() / ".local/state/evox2/fine-tune-latest.txt", 2000),
+        "window_hours": 24,
+    }
+
+
+def collect_kernel(trigger: str, query: str) -> dict:
+    ec = Path("/sys/class/ec_su_axb35")
+    fans = {}
+    for f in ("fan1", "fan2", "fan3"):
+        if (ec / f / "mode").exists():
+            fans[f] = {k: read_text(ec / f / k) for k in ("mode", "level", "rpm", "rampup_curve", "rampdown_curve")}
+    return {
+        "uname_r": run_cmd(["uname", "-r"])[1],
+        "modinfo_path": run_cmd(["modinfo", "-n", "ec_su_axb35"])[1],
+        "lsmod": run_cmd(["sh", "-c", "lsmod | grep '^ec_su_axb35' || true"])[1],
+        "dkms_status": run_cmd(["dkms", "status"])[1],
+        "fans": fans,
+        "thermal_timer": run_cmd(["systemctl", "--user", "is-active", "evox2-thermal-guard.timer"])[1],
+        "postboot_check": read_text(Path.home() / ".hermes/profiles/ofcrm/cache/evox2-postboot-verify.txt", 3000),
+        "listening_guard_present": (Path.home() / ".local/bin/hermes-update-guard").is_file(),
+    }
+
+
+def collect_backup(trigger: str, query: str) -> dict:
+    backups = Path.home() / "backups"
+    archives = sorted(backups.glob("omarchy-custom-*.tar.gz")) if backups.is_dir() else []
+    latest = backups / "omarchy-custom-latest.tar.gz"
+    restore = sorted((hermes_home() / "backups").glob("pre-update-*"), key=lambda p: p.stat().st_mtime, reverse=True)
+    info = {
+        "omarchy_backups": [{"name": a.name, "size_mb": round(a.stat().st_size / 1e6, 1), "mtime": int(a.stat().st_mtime)} for a in archives[-3:]],
+        "latest_symlink": str(latest.resolve()) if latest.exists() else None,
+        "latest_age_h": round((time.time() - latest.stat().st_mtime) / 3600, 1) if latest.exists() else None,
+        "guard_restore_points": [],
+        "guard_update_receipt": read_text(hermes_home() / "logs/update_receipts/latest-update.json", 2000),
+    }
+    for rp in restore[:2]:
+        manifest = rp / "manifest.json"
+        info["guard_restore_points"].append({
+            "path": str(rp),
+            "has_manifest": manifest.exists(),
+            "entries": len(list(rp.iterdir())),
+            "manifest_head": read_text(manifest, 1200),
+        })
+    return info
+
+
+def collect_fleet(trigger: str, query: str) -> dict:
+    home = hermes_home()
+    dbs = [home / "state.db"] + sorted((home / "profiles").glob("*/state.db"))
+    names = ["default"] + [p.parent.parent.name for p in dbs[1:]]
+    return {
+        "profiles": names,
+        "profile_dbs": [str(p) for p in dbs if p.exists()],
+        "guard_health_hint": "run: hermes-update-guard health (read-only) and inspect sqlite session_admissions per profile",
+    }
+
+
+def collect_omarchy(trigger: str, query: str) -> dict:
+    shell = read_json(Path.home() / ".config/omarchy/shell.json") or {}
+    layout = (shell.get("bar") or {}).get("layout") or {}
+    plugins = []
+    pdir = Path.home() / ".config/omarchy/plugins"
+    if pdir.is_dir():
+        for d in sorted(pdir.iterdir()):
+            if (d / "manifest.json").is_file():
+                rc, out = run_cmd(["omarchy", "plugin", "validate", str(d) + "/"], timeout=15)
+                plugins.append({"id": d.name, "validate_rc": rc, "out": clean_text(out, 120)})
+    return {
+        "shell_json_valid": bool(shell),
+        "bar_layout": {k: [i.get("id") for i in v] for k, v in layout.items() if isinstance(v, list)},
+        "plugins": plugins,
+        "disabled_plugin_source": "omarchy plugin list --json",
+        "recent_shell_warn_hint": "journalctl --user -b --no-pager | grep 'omarchy-shell\\[' | filter known-benign scanner/socket/lock lines",
+    }
+
+
+def collect_ci(trigger: str, query: str) -> dict:
+    repos = []
+    for name, path in [("hermes-update-guard", Path.home() / "repos/hermes-update-guard"), ("omarchy-hermes-guard", Path.home() / "repos/omarchy-hermes-guard")]:
+        if not path.is_dir():
+            continue
+        repos.append({
+            "name": name,
+            "path": str(path),
+            "branch": run_cmd(["git", "-C", str(path), "status", "--short", "--branch"], timeout=10)[1],
+            "head": run_cmd(["git", "-C", str(path), "log", "--oneline", "-1"], timeout=10)[1],
+        })
+    guard = Path.home() / ".local/bin/hermes-update-guard"
+    dash = Path.home() / ".local/bin/hermes-guard-dashboard"
+    return {
+        "repos": repos,
+        "installed_guard_version": run_cmd([str(guard), "--version"], timeout=10)[1] if guard.exists() else "missing",
+        "installed_dashboard_version": run_cmd([str(dash), "--version"], timeout=10)[1] if dash.exists() else "missing",
+        "open_prs_hint": "gh pr list --state open in ~/repos/hermes-update-guard and ~/repos/omarchy-hermes-guard; gh pr checks <n>",
+    }
+
+
+def collect_security(trigger: str, query: str) -> dict:
+    sshd = run_cmd(["sh", "-c", "grep -RhE '^[[:space:]]*(PasswordAuthentication|PermitRootLogin|PubkeyAuthentication|PermitEmptyPasswords)' /etc/ssh/sshd_config /etc/ssh/sshd_config.d 2>/dev/null | sort -u"])[1]
+    ports = run_cmd(["ss", "-tulpn"], timeout=10)[1]
+    perms = []
+    for p in [hermes_home() / ".env", hermes_home() / "config.yaml"] + sorted((hermes_home() / "profiles").glob("*/.env")) if (hermes_home() / "profiles").is_dir() else []:
+        if p.exists():
+            st = p.stat()
+            perms.append({"path": str(p), "mode": oct(st.st_mode & 0o777)})
+    return {
+        "sshd_effective_lines": sshd[:2000],
+        "listening_sockets": "\n".join(ports.splitlines()[:60]),
+        "sensitive_file_perms": perms,
+        "note": "Never print secret values; only report config/perms/ports.",
+    }
+
+
+def collect_ask(trigger: str, query: str) -> dict:
+    return {"query": clean_text(query, 2000) or "(empty query)", "hint": "Use read-only terminal exploration; answer in the JSON `answer` field."}
+
+
+def collect_tune(trigger: str, query: str) -> dict:
+    path = Path.home() / ".local/state/evox2/fine-tune.jsonl"
+    lines = read_text(path, 400000).splitlines()[-200:]
+    parsed = []
+    for ln in lines:
+        try:
+            parsed.append(json.loads(ln))
+        except ValueError:
+            continue
+    status_counts: dict[str, int] = {}
+    issue_counts: dict[str, int] = {}
+    action_counts: dict[str, int] = {}
+    for d in parsed:
+        status_counts[str(d.get("status"))] = status_counts.get(str(d.get("status")), 0) + 1
+        for i in d.get("issues") or []:
+            issue_counts[str(i)] = issue_counts.get(str(i), 0) + 1
+        for a in d.get("actions") or []:
+            action_counts[str(a)] = action_counts.get(str(a), 0) + 1
+    top = lambda m: sorted(m.items(), key=lambda kv: -kv[1])[:8]
+    return {
+        "runs_in_window": len(parsed),
+        "status_counts": status_counts,
+        "top_issues": top(issue_counts),
+        "top_actions": top(action_counts),
+        "recent_runs": parsed[-4:],
+        "guard_plugin_repos": [str(Path.home() / "repos/hermes-update-guard"), str(Path.home() / "repos/omarchy-hermes-guard")],
+    }
+
+
+# --------------------------------------------------------------------------- job prompts
+
+GUARD_PROMPT = """You are the HERMES HARNESS OVERSEER for hermes-update-guard on this host.
 You are a real Hermes Agent with terminal/file tools. Your job is to supervise a guarded Hermes
 Agent update and FIX failures safely, not merely report them.
 
@@ -208,51 +476,276 @@ SAFE FIXES you may perform yourself with the terminal tool:
 1. Stale `.hermes-update*` markers: `hermes-update-guard quarantine --apply`.
 2. Re-run verification: `hermes-update-guard verify`.
 3. Provider drift vs golden.json: inspect `hermes-update-guard diff --baseline golden` and the
-   profile configs. If the live surface is the clearly intended current model/provider setup (for
-   example the operator just switched models), run `hermes-update-guard export`, then
-   `hermes-update-guard diff --baseline last-known` (must exit 0), then `hermes-update-guard bless`,
-   then `hermes-update-guard verify`. Never bless if another blocker or unrelated failure exists.
+   profile configs. If the live surface is the clearly intended current model/provider setup, run
+   `hermes-update-guard export`, then `hermes-update-guard diff --baseline last-known` (must exit 0),
+   then `hermes-update-guard bless`, then `hermes-update-guard verify`. Never bless with other blockers.
 4. Low-risk local issues clearly caused by the update (a failed local unit with a missing path, an
-   owed local build, a stale duplicate launcher, a stale description on a service): repair them,
-   recording every command you ran and its result. Do not uninstall packages or edit SSH/auth/network
-   or delete user data.
+   owed local build, a stale duplicate launcher): repair them, recording every command and result.
+   Do not uninstall packages or edit SSH/auth/network or delete user data.
 5. If a failure is fixed and a new guarded attempt is genuinely needed, you may run ONCE:
    `hermes-update-guard update --detached --close-desktop` — only when no guarded run is active and
    no hermes-update-guard update process is alive. Never loop retries.
-
-Answer format: your FINAL message must contain a single JSON object (nothing else after it):
-{"status":"clear|watching|fixed|blocked","headline":"<=100 chars",
- "actions":["command -> result (<=140 chars)"],"notes":["<=160 chars"]}
-status meaning: clear = run verified/no action needed; watching = run still active; fixed = you
-repaired something (report verify result); blocked = needs a human decision or you could not fix it.
 """
 
+HEALTH_PROMPT = """JOB health — SYSTEM DOCTOR (policy: SAFE-FIX, bounded whitelist)
 
-def build_context(trigger: str) -> dict:
-    ctx = {
-        "trigger": trigger,
-        "now_local": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "now_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "hermes_home": str(hermes_home()),
-        "guard_bin": guard_bin(),
-        "tuning": read_json(tuning_file()) or {},
-        "guard_brief": guard_brief(),
-        "run": run_state(),
-        "log_tail": log_tail(),
-    }
-    if trigger == "start":
-        # 5 s of clock/order slack: the guard writes guard-run.json right after launch.
-        ctx["min_run_start_local"] = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - 5))
+Goal: triage this EVO-X2 Omarchy host's health and explain causes:
+- failed system/user units; thermal guard + fine-tune latest report (`~/.local/state/evox2/fine-tune-latest.txt`, `~/.local/state/evox2/fine-tune.jsonl`)
+- EC fan driver/curve + temperatures (`/sys/class/ec_su_axb35`, `sensors`)
+- disk space (`df -h /home`), memory
+- Omarchy plugins validation (`omarchy plugin validate <dir>/`, note superwhisper-panel is a vendor symlink the validator rejects; skip it or check target) + recent `omarchy-shell` QML warnings (ignore known-benign scanner/socket/lock/pam lines)
+- Hermes guard drift (`hermes-update-guard diff --baseline golden` / `last-known`, read-only) and last guarded run state
+- Hermes gateway active + recent errors (`journalctl --user -u hermes-gateway.service`, errors.log tail)
+Whitelisted safe fixes you MAY run when clearly needed:
+- `python3 ~/.local/bin/evox2-fine-tune.py` (runs the documented safe self-heal)
+- `systemctl --user start evox2-thermal-guard.timer` if inactive
+- `systemctl --user enable --now evox2-postboot-verify.service` if disabled
+- re-apply fan curve writes only if `/sys/class/ec_su_axb35/fan1/mode` is writable by the current user
+- `omarchy-shell shell reloadPlugins` or `omarchy restart shell` ONLY if quickshell is dead or a QML error breaks the bar
+Otherwise report only. Never bless drift, never run hermes update, never remove packages, never touch SSH/auth/network.
+Status: "ok" (healthy), "warn" (issues found but not fixed), "fixed" (you applied a safe fix), "blocked" (needs owner)."""
+
+LOGS_PROMPT = f"""JOB logs — NIGHTLY LOG DIGEST (policy: READ-ONLY)
+
+Goal: digest Hermes logs from the last 24 hours across the main home and all profiles. Use the
+context paths; inspect recent lines quickly (e.g. `find ... -name '*.log*' -mmin -1440`, `tail`,
+`grep -c`). Focus on:
+- repeated/new WARNING/ERROR/EXCEPTION signatures and which profile(s) they come from
+- what is NEW vs known noise (old build-failure traces, deprecation notices, restart transients)
+- likely root cause and a concrete suggested code/config fix (ticket text) per top issue
+- do NOT run `hermes-update-guard snapshot-logs` or edit anything; do NOT print secrets/tokens.
+Status: "ok" (nothing notable), "warn" (notable recurring/new issues), "blocked" (cannot read logs)."""
+
+KERNEL_PROMPT = """JOB kernel — KERNEL-UPDATE POSTFLIGHT (policy: READ-ONLY, report; thermal timer start allowed)
+
+Goal: after a rolling kernel update, prove the out-of-tree EC fan driver + curve survived:
+- `uname -r` must equal the `vermagic` of `modinfo ec_su_axb35` (`modinfo -n ec_su_axb35` must exist for the running kernel)
+- module loaded (`lsmod | grep '^ec_su_axb35'`), DKMS entry installed (`dkms status`), `/etc/modules-load.d/ec_su_axb35.conf`
+- `/sys/class/ec_su_axb35/fan1..3`: mode=curve, rampup=36,44,52,60,68, rampdown=32,40,48,56,64, sane rpm
+- `evox2-thermal-guard.timer` active; `evox2-postboot-verify.txt` result; `evox2-fan-curve*` units active
+If any check fails, report exactly what is missing and the recovery command; you may start an
+inactive `evox2-thermal-guard.timer` (`systemctl --user start ...`) only. Do not modprobe/rebuild
+(needs root), do not run pacman, do not change anything else.
+Status: "ok", "warn", "fixed" (only if you started the timer), "blocked"."""
+
+BACKUP_PROMPT = """JOB backup — BACKUP VERIFIER (policy: SAFE-FIX limited to backup refresh)
+
+Goal: verify restore points:
+- `~/backups/omarchy-custom-latest.tar.gz` resolves to the newest `omarchy-custom-*.tar.gz`, age < 7 days,
+  size plausible, and `tar -tzf <archive> | wc -l` succeeds with a meaningful file count
+- newest `~/.hermes/backups/pre-update-*` restore point: manifest present/COMPLETE, DB files and
+  .env/auth.json secrets present (non-empty), `manifest.json` consistent with directory; do NOT print secrets
+- newest guard update receipt not in a running state (`~/.hermes/logs/update_receipts/`)
+Safe fix you may run: if the omarchy-custom archive is missing, >7 days old or corrupt, run
+`python3 ~/.local/bin/evox2-fine-tune.py` (refresh path) and re-check; never delete old backups.
+Do not run heavy SQLite integrity scans over multi-GB restore-point DBs unless they finish in <60s.
+Status: "ok", "warn", "fixed" (refreshed), "blocked"."""
+
+FLEET_PROMPT = """JOB fleet — HERMES FLEET DOCTOR (policy: READ-ONLY)
+
+Goal: health of the Hermes fleet's sessions/transcripts (read-only):
+- run `hermes-update-guard health` (or inspect profile state.db with sqlite3 read-only) for dup live rows
+  (same message_uid in same session with active=1), achive bloat, stuck compression sessions
+- per profile `session_admissions`: unknown (blocked/lost turns), queued behind unknown, stale started
+- recent gateway/errors log anomalies (unknown_execution, queue stuck, crash loops)
+- sizes of scratch/cache dirs and any obvious bloat (report only)
+Suggest exact safe commands/fixes (e.g. `hermes sessions discard <session> --yes` for a human to run);
+do NOT mutate DBs, do not discard/prune/delete sessions, do not restart gateway.
+Status: "ok", "warn", "blocked"."""
+
+OMARCHY_PROMPT = """JOB omarchy — OMARCHY BAR/PLUGIN DOCTOR (policy: READ-ONLY)
+
+Goal: validate the Omarchy shell/bar configuration:
+- run `omarchy plugin validate <plugin>/` on every plugin folder (superwhisper-panel is a vendor symlink the validator rejects; skip it); list enabled/disabled via `omarchy plugin list --json`
+- check `~/.config/omarchy/shell.json` is valid JSON, bar layout widgets reference real/enabled plugins,
+  look for unused/conflicting/duplicate stat widgets
+- scan today's `omarchy-shell` journal for unexpected QML/reference/binding errors (ignore known-benign
+  qmlscanner "outside of config folder", socket PeerClosedError, portal, lock-screen contentItem warnings)
+- check quickshell process is alive and bar window exists? report what you can measure.
+Report concrete suggestions; do NOT edit shell.json, do NOT restart shell, do NOT disable/enable plugins.
+Status: "ok", "warn", "blocked"."""
+
+CI_PROMPT = """JOB ci — RELEASE/CI GUARDIAN (policy: READ-ONLY)
+
+Goal: report repo and release health:
+- in `~/repos/hermes-update-guard` and `~/repos/omarchy-hermes-guard`: `git status --short --branch`,
+  HEAD vs origin (behind/ahead), unpushed commits; `gh pr list --state open` and `gh pr checks <n>` for open PRs
+- compare installed `hermes-update-guard --version`, dashboard version, repo Cargo.toml versions, and binary mtimes
+  (`~/.local/bin/...` vs repo target/release if present)
+- flag any red/pending CI, drifted installs, or dirty trees. Do NOT push, merge, tag, release or edit repos.
+Status: "ok", "warn", "blocked"."""
+
+SECURITY_PROMPT = """JOB security — SECURITY AUDIT (policy: READ-ONLY REPORT)
+
+Goal: a concise, non-destructive security audit of this workstation:
+- SSH server config: `PasswordAuthentication`, `PermitRootLogin`, `PubkeyAuthentication`, `PermitEmptyPasswords`
+  (read `/etc/ssh/sshd_config` + `sshd_config.d/`; never change them)
+- listening TCP/UDP sockets (`ss -tulpn`; summarize exposed services/addresses, note tailnet 100.x/localhost vs public)
+- file permissions of Hermes secrets/configs (`~/.hermes/.env`, `auth.json`, `profiles/*/.env`,
+  `~/.hermes/profiles/*/config.yaml`) — report mode/owner problems; NEVER print secret values
+- obvious world-writable or secret-leaking files in `~/.config/omarchy`, `~/.hermes` (bounded find)
+- sudoers/NOPASSWD summary if readable (`sudo -n -l` may work)
+Report prioritized findings with exact remediation suggestions for the owner. Make no changes whatsoever.
+Status: "ok", "warn", "blocked"."""
+
+ASK_PROMPT = """JOB ask — BAR ASSISTANT (policy: READ-ONLY)
+
+Goal: answer the operator's QUESTION in the context `query` about this Omarchy/EVO-X2/Hermes host.
+Explore with read-only commands (`sensors`, `systemctl status`, `journalctl`, `df`, `hermes-update-guard`
+read-only subcommands, config files — never print secrets). Be concise and concrete: put the direct
+answer in the JSON `answer` field (<=800 chars), with supporting evidence in notes/actions.
+If the answer requires a change, explain the exact safe command or harness job to run, but DO NOT
+perform any modification, install, update, restart or delete.
+Status: "ok" (answered), "warn" (answered with a warning/issue found), "blocked" (cannot determine)."""
+
+TUNE_PROMPT = """JOB tune — SELF-TUNING ANALYST (policy: READ-ONLY)
+
+Goal: turn the fine-tune history into real improvements:
+- analyze the `fine_tune_recent` / top issues/actions in context and `~/.local/state/evox2/fine-tune.jsonl`
+  (last 200 runs) — recurring warnings, false positives, checks that repeatedly self-heal, new failure classes
+- cross-check the guard/plugin/dashboard repos (`~/repos/hermes-update-guard`, `~/repos/omarchy-hermes-guard`)
+  and installed logs where useful (read-only)
+- propose 1-5 concrete, prioritized code/config changes with evidence (file/function + problem + fix + test idea)
+- note false-positive filters in fine-tune.py or guard logsignals that need tuning
+Do NOT edit any file, commit, push, or run updates. Put the top proposal summary in `answer`.
+Status: "ok" (no changes needed), "warn" (improvements proposed), "blocked"."""
+
+
+# --------------------------------------------------------------------------- job registry
+
+JOBS = {
+    "guard": {
+        "title": "Guarded Hermes update overseer",
+        "policy": "safe-fix",
+        "prompt": GUARD_PROMPT,
+        "collect": collect_guard,
+        "statuses": ("clear", "watching", "fixed", "blocked"),
+        "budget": 1500,
+        "turns": 40,
+    },
+    "health": {
+        "title": "System doctor / health triage",
+        "policy": "safe-fix",
+        "prompt": HEALTH_PROMPT,
+        "collect": collect_health,
+        "statuses": ("ok", "warn", "fixed", "blocked"),
+        "budget": 420,
+        "turns": 18,
+    },
+    "logs": {
+        "title": "Nightly log digest",
+        "policy": "read-only",
+        "prompt": LOGS_PROMPT,
+        "collect": collect_logs,
+        "statuses": ("ok", "warn", "blocked"),
+        "budget": 420,
+        "turns": 18,
+    },
+    "kernel": {
+        "title": "Kernel-update postflight",
+        "policy": "read-only (+ start thermal timer)",
+        "prompt": KERNEL_PROMPT,
+        "collect": collect_kernel,
+        "statuses": ("ok", "warn", "fixed", "blocked"),
+        "budget": 300,
+        "turns": 14,
+    },
+    "backup": {
+        "title": "Backup verifier",
+        "policy": "safe-fix (refresh only)",
+        "prompt": BACKUP_PROMPT,
+        "collect": collect_backup,
+        "statuses": ("ok", "warn", "fixed", "blocked"),
+        "budget": 420,
+        "turns": 16,
+    },
+    "fleet": {
+        "title": "Hermes fleet doctor",
+        "policy": "read-only",
+        "prompt": FLEET_PROMPT,
+        "collect": collect_fleet,
+        "statuses": ("ok", "warn", "blocked"),
+        "budget": 420,
+        "turns": 18,
+    },
+    "omarchy": {
+        "title": "Omarchy bar/plugin doctor",
+        "policy": "read-only",
+        "prompt": OMARCHY_PROMPT,
+        "collect": collect_omarchy,
+        "statuses": ("ok", "warn", "blocked"),
+        "budget": 360,
+        "turns": 16,
+    },
+    "ci": {
+        "title": "Release / CI guardian",
+        "policy": "read-only",
+        "prompt": CI_PROMPT,
+        "collect": collect_ci,
+        "statuses": ("ok", "warn", "blocked"),
+        "budget": 300,
+        "turns": 14,
+    },
+    "security": {
+        "title": "Security audit",
+        "policy": "read-only",
+        "prompt": SECURITY_PROMPT,
+        "collect": collect_security,
+        "statuses": ("ok", "warn", "blocked"),
+        "budget": 360,
+        "turns": 16,
+    },
+    "ask": {
+        "title": "Bar assistant",
+        "policy": "read-only",
+        "prompt": ASK_PROMPT,
+        "collect": collect_ask,
+        "statuses": ("ok", "warn", "blocked"),
+        "budget": 420,
+        "turns": 18,
+        "needs_query": True,
+    },
+    "tune": {
+        "title": "Self-tuning analyst",
+        "policy": "read-only",
+        "prompt": TUNE_PROMPT,
+        "collect": collect_tune,
+        "statuses": ("ok", "warn", "blocked"),
+        "budget": 420,
+        "turns": 18,
+    },
+}
+
+
+# --------------------------------------------------------------------------- prompt + parse
+
+
+def build_context(job: str, trigger: str, query: str) -> dict:
+    spec = JOBS[job]
+    ctx = {"job": job, "title": spec["title"], "policy": spec["policy"], **now_block()}
+    try:
+        extra = spec["collect"](trigger, query)
+    except Exception as exc:  # collector must never abort the run
+        extra = {"collector_error": clean_text(exc, 200)}
+    ctx.update(extra)
     return ctx
 
 
-def build_prompt(trigger: str) -> str:
-    ctx = build_context(trigger)
+def build_prompt(job: str, trigger: str, query: str) -> str:
+    spec = JOBS[job]
+    ctx = build_context(job, trigger, query)
     body = json.dumps(ctx, ensure_ascii=False, indent=1)
     if len(body) > MAX_BODY:
-        ctx.pop("log_tail", None)
+        for key in ("log_tail", "guard_logdiff", "fine_tune_latest"):
+            ctx.pop(key, None)
         body = json.dumps(ctx, ensure_ascii=False, indent=1)[:MAX_BODY]
-    return f"{SYSTEM}\nCURRENT STATE (measured just now, trigger={trigger}):\n{body}\n"
+    statuses = "|".join(spec["statuses"])
+    rules = COMMON_RULES.replace("POLICY below", f"POLICY ({spec['policy']}) below").replace("<STATUSES>", statuses)
+    return (
+        f"{spec['prompt']}\n\n{rules}\n"
+        f"JOB: {job} — {spec['title']} (trigger={trigger}, policy={spec['policy']}, statuses: {statuses})\n"
+        f"MEASURED STATE (collected just now):\n{body}\n"
+    )
 
 
 def extract_last_json(text: str) -> dict:
@@ -270,22 +763,42 @@ def extract_last_json(text: str) -> dict:
     return best
 
 
-def validate(data: dict) -> dict:
+def validate(job: str, data: dict) -> dict:
+    spec = JOBS[job]
     status = str(data.get("status", "")).strip().lower()
-    if status not in ALLOWED_STATUS:
+    if status not in spec["statuses"]:
         status = "blocked"
     actions = [clean_text(a, 160) for a in (data.get("actions") or []) if clean_text(a, 160)][:12]
     notes = [clean_text(n, 180) for n in (data.get("notes") or []) if clean_text(n, 180)][:8]
-    return {
+    out = {
         "status": status,
         "headline": clean_text(data.get("headline"), 110) or "no headline",
         "actions": actions,
         "notes": notes,
     }
+    if isinstance(data.get("answer"), str) and data["answer"].strip():
+        out["answer"] = clean_text(data["answer"], 800)
+    return out
 
 
-def cmd_run(trigger: str, print_prompt: bool = False) -> int:
-    prompt = build_prompt(trigger)
+# --------------------------------------------------------------------------- commands
+
+
+def cmd_run(job: str, trigger: str, query: str, print_prompt: bool = False) -> int:
+    if job not in JOBS:
+        print(f"unknown job '{job}'. Known: {', '.join(JOBS)}", file=sys.stderr)
+        return 2
+    spec = JOBS[job]
+    if spec.get("needs_query") and not query.strip() and not print_prompt:
+        doc = {
+            "at": int(time.time()), "trigger": trigger, "agent": "hermes", "job": job,
+            "status": "blocked", "headline": "ask job needs --query TEXT", "actions": [], "notes": [],
+            "state": "blocked", "duration_s": 0,
+        }
+        write_atomic(harness_file(job), json.dumps(doc, ensure_ascii=False, indent=1))
+        return 0
+
+    prompt = build_prompt(job, trigger, query)
     if print_prompt:
         print(prompt)
         return 0
@@ -295,27 +808,25 @@ def cmd_run(trigger: str, print_prompt: bool = False) -> int:
         # A harness run is already supervising; never run two.
         return 0
 
-    base = {"at": int(time.time()), "trigger": trigger, "agent": "hermes"}
-    budget = int(os.environ.get("OMARCHY_GUARD_HARNESS_BUDGET") or 1500)
-    turns = int(os.environ.get("OMARCHY_GUARD_HARNESS_TURNS") or 40)
-    prompt_path = state_dir() / "harness-prompt.txt"
+    base = {"at": int(time.time()), "trigger": trigger, "agent": "hermes", "job": job}
+    budget = int(os.environ.get("OMARCHY_GUARD_HARNESS_BUDGET") or spec["budget"])
+    turns = int(os.environ.get("OMARCHY_GUARD_HARNESS_TURNS") or spec["turns"])
+    prompt_path = state_dir() / f"harness-prompt-{job}.txt"
     write_atomic(prompt_path, prompt)
 
     env = {**os.environ, "HERMES_HOME": str(hermes_home())}
-    bin_path = hermes_bin()
     cmd = [
-        bin_path, "chat", "--query-file", str(prompt_path), "--oneshot", "--quiet",
-        "--yolo", "--format", "text", "--max-turns", str(turns), "--run-budget", str(budget),
+        hermes_bin(), "chat", "--query-file", str(prompt_path), "--oneshot", "--quiet",
+        "--yolo", "-t", "terminal", "--format", "text",
+        "--max-turns", str(turns), "--run-budget", str(budget),
     ]
     started = time.time()
     try:
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=budget + 120, env=env, cwd=str(Path.home()),
-        )
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=budget + 120, env=env, cwd=str(Path.home()))
         raw = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
         rc = proc.returncode
     except subprocess.TimeoutExpired as exc:
-        raw = (exc.stdout or "") + "\n" + (exc.stderr or "") if isinstance(exc.stdout, str) else ""
+        raw = ((exc.stdout or "") + "\n" + (exc.stderr or "")) if isinstance(exc.stdout, str) else ""
         rc = -1
         raw += f"\nharness timed out after {budget + 120}s"
     except OSError as exc:
@@ -326,7 +837,7 @@ def cmd_run(trigger: str, print_prompt: bool = False) -> int:
         log_file().parent.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
         with open(log_file(), "a", encoding="utf-8") as fh:
-            fh.write(f"\n=== harness {stamp} trigger={trigger} rc={rc} dur={int(time.time()-started)}s ===\n")
+            fh.write(f"\n=== harness {stamp} job={job} trigger={trigger} rc={rc} dur={int(time.time()-started)}s ===\n")
             fh.write(raw[-120000:])
     except OSError:
         pass
@@ -336,32 +847,41 @@ def cmd_run(trigger: str, print_prompt: bool = False) -> int:
     if m:
         session = m.group(1).strip()
     try:
-        result = validate(extract_last_json(raw))
+        result = validate(job, extract_last_json(raw))
     except ValueError as exc:
         result = {
             "status": "blocked",
-            "headline": "harness answer unreadable",
+            "headline": f"{job} harness answer unreadable",
             "actions": [],
             "notes": [clean_text(str(exc), 160), clean_text(raw.strip().splitlines()[-1] if raw.strip() else "no output", 160)],
         }
-    doc = {**base, **result, "state": "ok" if result["status"] != "blocked" else "blocked",
-           "session_id": session, "duration_s": int(time.time() - started)}
-    write_atomic(harness_file(), json.dumps(doc, ensure_ascii=False, indent=1))
+    doc = {
+        **base, **result,
+        "state": "ok" if result["status"] != "blocked" else "blocked",
+        "session_id": session,
+        "duration_s": int(time.time() - started),
+    }
+    write_atomic(harness_file(job), json.dumps(doc, ensure_ascii=False, indent=1))
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(prog="harness.py")
     parser.add_argument("command", nargs="?", default="run")
-    parser.add_argument("values", nargs="*")
+    parser.add_argument("--job", default="guard")
     parser.add_argument("--trigger", default="manual")
+    parser.add_argument("--query", default="")
     parser.add_argument("--print-prompt", action="store_true")
     args = parser.parse_args()
+    if args.command == "jobs":
+        print(json.dumps({k: {"title": v["title"], "policy": v["policy"], "statuses": v["statuses"]} for k, v in JOBS.items()}, indent=1))
+        return 0
     if args.command == "show":
-        print(harness_file().read_text(encoding="utf-8") if harness_file().exists() else "{}")
+        path = harness_file(args.job)
+        print(path.read_text(encoding="utf-8") if path.exists() else "{}")
         return 0
     if args.command == "run":
-        return cmd_run(args.trigger, print_prompt=args.print_prompt)
+        return cmd_run(args.job, args.trigger, args.query, print_prompt=args.print_prompt)
     parser.print_help()
     return 2
 
