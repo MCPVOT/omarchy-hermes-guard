@@ -239,10 +239,18 @@ BarWidget {
     // A command-line verify failure from an older run is history once the run is
     // verified again (or a new run starts): do not keep rendering it under the card.
     if (after === "pass" || after === "running") root.verifyLine = ""
-    if (before !== after && (after === "pass" || after === "fail")) {
-      root.readLog()
-      root.kickOverseer("finished")
-      if (after === "fail") root.kickHarness("finished")
+    // First load of the file is history, not a new run: do not spend a harness turn or an
+    // overseer call on a run that already finished. Every later transition is an event.
+    if (before !== "idle" && before !== after) {
+      if (after === "running") {
+        root.openDashboard()
+        root.kickOverseer("start")
+        root.kickHarness("start")
+      } else if (after === "pass" || after === "fail") {
+        root.readLog()
+        root.kickOverseer("finished")
+        root.kickHarness("finished")
+      }
     }
   }
 

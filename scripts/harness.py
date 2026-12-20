@@ -198,9 +198,10 @@ HARD RULES (never break these):
 - A finished run is verified only when exit_code == 0, blockers is empty, no stage is failed, and a
   fresh `hermes-update-guard verify` exits 0 (a successful standalone verify records reverify in
   guard-run.json).
-- When trigger is `start`, the guard just launched a NEW run. Poll guard-run.json until a run that
-  started within the last few minutes appears, then supervise it until finished_at is set. Ignore an
-  older finished run. If no new run appears within 90 seconds, report blocked.
+- When trigger is `start`, the guard just launched a NEW run. Poll guard-run.json until a run whose
+  started_at is >= min_run_start_local appears (ignore any older finished run), then supervise it
+  until finished_at is set. If no new run appears within 90 seconds, report blocked.
+  (min_run_start_local is local wall-clock time a few seconds before the harness started.)
 - Poll with short sleeps (15-20s) in terminal commands; do not exceed your run budget (~20 min max).
 
 SAFE FIXES you may perform yourself with the terminal tool:
@@ -228,7 +229,7 @@ repaired something (report verify result); blocked = needs a human decision or y
 
 
 def build_context(trigger: str) -> dict:
-    return {
+    ctx = {
         "trigger": trigger,
         "now_local": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "now_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -239,6 +240,10 @@ def build_context(trigger: str) -> dict:
         "run": run_state(),
         "log_tail": log_tail(),
     }
+    if trigger == "start":
+        # 5 s of clock/order slack: the guard writes guard-run.json right after launch.
+        ctx["min_run_start_local"] = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - 5))
+    return ctx
 
 
 def build_prompt(trigger: str) -> str:
