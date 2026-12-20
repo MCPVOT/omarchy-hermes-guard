@@ -403,21 +403,52 @@ def validate(data: dict) -> dict:
 # ----------------------------------------------------------------------------- commands
 
 
-def cmd_review(trigger: str, print_prompt: bool = False) -> int:
-    context = build_context(trigger)
-    context_json = json.dumps(context, ensure_ascii=False)
-    if len(context_json) > MAX_BODY:
-        context.pop("log_tail", None)
-        context_json = json.dumps(context, ensure_ascii=False)[:MAX_BODY]
+def acquire_review_lock():
+    """Serialize reviews so the widget and a terminal ASK cannot overwrite each other's reading.
 
+    Returns an open lock handle, True when file locking is unavailable on this platform,
+    or None when another review is already in flight (caller leaves the newer reading alone).
+    """
+    try:
+        import fcntl
+    except ImportError:
+        return True
+    try:
+        state_dir().mkdir(parents=True, exist_ok=True)
+        handle = open(state_dir() / "overseer.lock", "a+")
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        handle.write(str(os.getpid()) + "\n")
+        handle.flush()
+        return handle
+    except OSError:
+        return None
+
+
+def cmd_review(trigger: str, print_prompt: bool = False) -> int:
     model = os.environ.get("OMARCHY_GUARD_MODEL") or DEFAULT_MODEL
     endpoint = os.environ.get("OMARCHY_GUARD_ENDPOINT") or DEFAULT_ENDPOINT
     if print_prompt:
+        context = build_context(trigger)
+        context_json = json.dumps(context, ensure_ascii=False)
+        if len(context_json) > MAX_BODY:
+            context.pop("log_tail", None)
+            context_json = json.dumps(context, ensure_ascii=False)[:MAX_BODY]
         print(json.dumps({"model": model, "endpoint": endpoint, "messages": [
             {"role": "system", "content": SYSTEM},
             {"role": "user", "content": context_json},
         ]}, indent=2))
         return 0
+
+    lock = acquire_review_lock()
+    if lock is None:
+        # Another review owns the reading; do not burn tokens or clobber a newer verdict.
+        return 0
+
+    context = build_context(trigger)
+    context_json = json.dumps(context, ensure_ascii=False)
+    if len(context_json) > MAX_BODY:
+        context.pop("log_tail", None)
+        context_json = json.dumps(context, ensure_ascii=False)[:MAX_BODY]
 
     base = {"at": int(time.time()), "trigger": trigger, "model": model, "state": "ok"}
     key = api_key()

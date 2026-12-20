@@ -159,6 +159,15 @@ BarWidget {
     return (doc.reverify && doc.reverify.passed === true) ? "LOG TAIL · pre-reverify" : "LOG TAIL"
   }
 
+  readonly property string reverifyText: {
+    var doc = root.runDoc || {}
+    var rv = doc.reverify
+    if (!rv || rv.passed !== true) return ""
+    var t = Date.parse(rv.at)
+    if (isNaN(t)) return "re-verified"
+    return "re-verified " + root.ageOf(Math.floor(t / 1000))
+  }
+
   readonly property string logPath: {
     var doc = root.runDoc || {}
     return doc.log_path ? String(doc.log_path) : (root.homeDir + "/.hermes/backups/guard-update.log")
@@ -453,6 +462,7 @@ BarWidget {
         actionRunning: actionProcess.running,
         overseerRunning: overseerProcess.running,
         reverify: (root.runDoc || {}).reverify || null,
+        reverifyText: root.reverifyText,
         exit_code: (root.runDoc || {}).exit_code
       })
     }
@@ -561,6 +571,18 @@ BarWidget {
             }
           }
         }
+      }
+
+      // --- reverify note ----------------------------------------------------
+      Text {
+        width: parent.width
+        visible: root.reverifyText !== ""
+        textFormat: Text.PlainText
+        text: "\u2713 " + root.reverifyText + " after the original verify failure"
+        color: root.green
+        font.family: Style.font.family
+        font.pixelSize: Style.font.bodySmall
+        wrapMode: Text.Wrap
       }
 
       // --- START ------------------------------------------------------------
