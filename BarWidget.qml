@@ -522,13 +522,13 @@ BarWidget {
     function close(): string { root.opened = false; return "closed" }
     function review(): string { root.kickOverseer("manual"); return "asked" }
     function harness(): string { root.kickHarness("manual"); return "asked" }
-    function job(name): string {
-      var j = String(name || "")
-      if (!/^[a-z]+$/.test(j)) return "unknown-job"
-      var p = jobProcess
-      if (p.running) return "busy"
-      p.command = ["python3", root.harnessBridge, "run", "--job", j]
-      p.running = true
+    function job(jobName: string): string {
+      var j = String(jobName || "")
+      var known = ["guard", "health", "logs", "kernel", "backup", "fleet", "omarchy", "ci", "security", "ask", "tune"]
+      if (known.indexOf(j) < 0) return "unknown-job"
+      if (jobProcess.running) return "busy"
+      jobProcess.command = ["python3", root.harnessBridge, "run", "--job", j]
+      jobProcess.running = true
       return "started:" + j
     }
     // A hotkey can start the same guarded update the START button does.
