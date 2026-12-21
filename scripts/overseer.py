@@ -418,12 +418,20 @@ def acquire_review_lock():
     try:
         state_dir().mkdir(parents=True, exist_ok=True)
         handle = open(state_dir() / "overseer.lock", "a+")
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        handle.write(str(os.getpid()) + "\n")
-        handle.flush()
-        return handle
     except OSError:
         return None
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    # The flock is the serialization; the PID is a diagnostic, not an append-only
+    # log. Truncate before writing so the file does not grow one PID per run forever.
+    handle.seek(0)
+    handle.truncate()
+    handle.write(str(os.getpid()) + "\n")
+    handle.flush()
+    return handle
 
 
 def cmd_review(trigger: str, print_prompt: bool = False) -> int:
