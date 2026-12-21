@@ -56,12 +56,28 @@ DEFAULT_STATUSES = ("ok", "warn", "fixed", "blocked")
 
 
 def state_dir() -> Path:
-    return Path(os.environ.get("OMARCHY_GUARD_STATE_DIR") or (Path.home() / ".local/state/omarchy-guard"))
+    explicit = os.environ.get("OMARCHY_GUARD_STATE_DIR")
+    if explicit:
+        return Path(explicit).expanduser()
+    xdg = os.environ.get("XDG_STATE_HOME")
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "state")
+    return base / "omarchy-guard"
+
+
+def _looks_like_home(path: Path) -> bool:
+    """Mirror hermes-update-guard env.rs: a root home has hermes-agent/ or profiles/."""
+    return path.is_dir() and ((path / "hermes-agent").is_dir() or (path / "profiles").is_dir())
 
 
 def hermes_home() -> Path:
-    raw = os.environ.get("OMARCHY_GUARD_HERMES_HOME") or os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")
-    return Path(raw).expanduser()
+    for key in ("OMARCHY_GUARD_HERMES_HOME", "HERMES_HOME"):
+        raw = os.environ.get(key)
+        if not raw:
+            continue
+        path = Path(raw).expanduser()
+        if _looks_like_home(path):
+            return path
+    return Path.home() / ".hermes"
 
 
 def harness_file(job: str = "guard") -> Path:
@@ -80,16 +96,43 @@ def tuning_file() -> Path:
     return state_dir() / "tuning.json"
 
 
+SECRET_PATTERNS = (
+    (re.compile(r"sk-or-[A-Za-z0-9_-]{8,}"), "[REDACTED]"),
+    (re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]{12,}"), "[REDACTED]"),
+    (re.compile(r"(?i)((?:api[_-]?key|token|password|secret)\s*[=:]\s*)[^\s\"']{6,}"), r"\1[REDACTED]"),
+)
+
+
+def redact_text(value) -> str:
+    text = str(value)
+    for pattern, replacement in SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
 def clean_text(value, limit=240) -> str:
-    text = re.sub(r"[\x00-\x08\x0b\x1f\x7f]", " ", str(value))
+    text = redact_text(value)
+    text = re.sub(r"[\x00-\x08\x0b\x1f\x7f]", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text[:limit]
 
 
+def ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
 def write_atomic(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(path.parent)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(text, encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
     os.replace(tmp, path)
 
 
@@ -122,7 +165,7 @@ def acquire_lock():
     except ImportError:
         return True
     try:
-        state_dir().mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(state_dir())
         handle = open(state_dir() / "harness.lock", "a+")
     except OSError:
         return None
@@ -234,10 +277,11 @@ COMMON_RULES = """HARD SAFETY RULES (never break):
 - Respect POLICY below. A read-only job must not modify files, settings, services, packages or DBs —
   only inspect and report. A safe-fix job may run only the whitelisted safe actions its prompt names.
 - Never print secrets (API keys, tokens, passwords, private keys, .env/auth.json contents). Never run
-  raw `hermes update` (only `hermes-update-guard update ...`) and never pass `--force`. Never edit
-  guard-run.json, update receipts, markers or logs to make a check pass. Never remove packages, change
-  SSH/auth/firewall/network settings, delete user data, or restart hermes-gateway unless explicitly
-  allowed below.
+  raw `hermes update` (only `hermes-update-guard update ...`) and never pass `--force`. Never run
+  `hermes-update-guard bless`, never run `export` to rewrite a baseline, and never start another guarded
+  update yourself. Never edit guard-run.json, update receipts, markers or logs to make a check pass.
+  Never remove packages, change SSH/auth/firewall/network settings, delete user data, or restart
+  hermes-gateway unless explicitly allowed below.
 - Every claim must come from a command you actually ran and its output. Use short timeouts and bounded
   output (e.g. `timeout 20 ... | tail -40`); never run interactive commands; never write files outside
   ~/.local/state.
@@ -481,18 +525,17 @@ HARD RULES (never break these):
 - Poll with short sleeps (15-20s) in terminal commands; do not exceed your run budget (~20 min max).
 
 SAFE FIXES you may perform yourself with the terminal tool:
-1. Stale `.hermes-update*` markers: `hermes-update-guard quarantine --apply`.
+1. Stale `.hermes-update*` markers or dead-pid receipts: `hermes-update-guard quarantine --receipts --apply`.
 2. Re-run verification: `hermes-update-guard verify`.
-3. Provider drift vs golden.json: inspect `hermes-update-guard diff --baseline golden` and the
-   profile configs. If the live surface is the clearly intended current model/provider setup, run
-   `hermes-update-guard export`, then `hermes-update-guard diff --baseline last-known` (must exit 0),
-   then `hermes-update-guard bless`, then `hermes-update-guard verify`. Never bless with other blockers.
+3. Provider drift: inspect `hermes-update-guard diff --baseline golden` and `diff --baseline last-known`
+   and the profile configs read-only. NEVER run `bless`, NEVER run `export` to rewrite the baseline, and
+   NEVER start another guarded update; report the drift and the exact commands the operator should run.
 4. Low-risk local issues clearly caused by the update (a failed local unit with a missing path, an
-   owed local build, a stale duplicate launcher): repair them, recording every command and result.
-   Do not uninstall packages or edit SSH/auth/network or delete user data.
-5. If a failure is fixed and a new guarded attempt is genuinely needed, you may run ONCE:
-   `hermes-update-guard update --detached --close-desktop` — only when no guarded run is active and
-   no hermes-update-guard update process is alive. Never loop retries.
+   owed local build, a stale duplicate launcher): repair only if it cannot affect user data,
+   credentials, auth/network or product state; record every command and result. Do not uninstall
+   packages, edit SSH/auth/network, delete user data, or restart the gateway.
+5. There is no automatic retry. If a new attempt is needed, report blocked with the exact operator
+   command; only the operator presses retry.
 """
 
 HEALTH_PROMPT = """JOB health — SYSTEM DOCTOR (policy: SAFE-FIX, bounded whitelist)
@@ -743,10 +786,15 @@ def build_prompt(job: str, trigger: str, query: str) -> str:
     spec = JOBS[job]
     ctx = build_context(job, trigger, query)
     body = json.dumps(ctx, ensure_ascii=False, indent=1)
-    if len(body) > MAX_BODY:
+    if len(body.encode("utf-8")) > MAX_BODY:
         for key in ("log_tail", "guard_logdiff", "fine_tune_latest"):
             ctx.pop(key, None)
-        body = json.dumps(ctx, ensure_ascii=False, indent=1)[:MAX_BODY]
+        ctx["context_truncated"] = True
+        body = json.dumps(ctx, ensure_ascii=False, indent=1)
+        if len(body.encode("utf-8")) > MAX_BODY:
+            ctx["guard_brief"] = {"truncated": True}
+            ctx["run"] = {"truncated": True}
+            body = json.dumps(ctx, ensure_ascii=False, indent=1)
     statuses = "|".join(spec["statuses"])
     rules = COMMON_RULES.replace("POLICY below", f"POLICY ({spec['policy']}) below").replace("<STATUSES>", statuses)
     return (
@@ -842,11 +890,15 @@ def cmd_run(job: str, trigger: str, query: str, print_prompt: bool = False) -> i
         rc = -1
 
     try:
-        log_file().parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(log_file().parent)
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
         with open(log_file(), "a", encoding="utf-8") as fh:
             fh.write(f"\n=== harness {stamp} job={job} trigger={trigger} rc={rc} dur={int(time.time()-started)}s ===\n")
-            fh.write(raw[-120000:])
+            fh.write(redact_text(raw[-120000:]))
+        try:
+            os.chmod(log_file(), 0o600)
+        except OSError:
+            pass
     except OSError:
         pass
 

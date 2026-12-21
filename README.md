@@ -21,7 +21,7 @@ omarchy bar put mcpvot.guard --section right
 Requirements:
 
 - [`hermes-update-guard`](https://github.com/MCPVOT/hermes-update-guard) on `PATH` (the plugin was
-  built against 0.8.3; anything that has `overseer --json` and `guard-run.json` works)
+  built against 0.8.8; anything that has `overseer --json` and `guard-run.json` works)
 - `python3` (the overseer bridge is stdlib-only — no pip install)
 - an OpenRouter key: `OPENROUTER_API_KEY` in the environment, `~/.hermes/profiles/mcpvot/.env` or
   `~/.hermes/.env`. The model defaults to `deepseek/deepseek-v4.1-flash-1214`.
@@ -118,8 +118,9 @@ The widget never talks to a model itself. It runs [`scripts/overseer.py`](script
 3. sends that, with the current tuning, to DeepSeek on OpenRouter
 4. validates the answer and writes one file the widget reads: `overseer.json`
 
-It runs on **start**, when the run **finishes** (the widget watches the state file), after a
-choice action, and on **ASK**.
+The read-only overseer runs on **start** (once the new run state actually exists), when the run
+**finishes**, after a choice action, and on **ASK**. The Hermes Agent harness runs only when the
+operator clicks **HARNESS** or picks a `harness` choice, and it never retries or blesses on its own.
 
 ### What it may answer
 
@@ -137,13 +138,14 @@ choice action, and on **ASK**.
 }
 ```
 
-`action` must be one of five ids, and the **widget** maps each id to a command it already owns:
+`action` must be one of six ids, and the **widget** maps each id to a command it already owns:
 
 | action | what the widget runs |
 | --- | --- |
 | `retry` | the same START command, only when the run is not live |
-| `quarantine` | `hermes-update-guard quarantine --apply`, then a fresh reading |
+| `quarantine` | `hermes-update-guard quarantine --receipts --apply`, then a fresh reading |
 | `verify` | `hermes-update-guard verify`, its last lines shown in the blocker line, then a fresh reading |
+| `harness` | starts the manual Hermes Agent harness (never auto-started, never auto-retries or blesses) |
 | `open_log` | `xdg-open` on the update log |
 | `stop` | clears the buttons; nothing runs |
 
@@ -159,8 +161,8 @@ run is live"; the allowlist is the part that is enforced.
 | --- | --- |
 | `OMARCHY_GUARD_MODEL` | `deepseek/deepseek-v4.1-flash-1214` |
 | `OMARCHY_GUARD_ENDPOINT` | `https://openrouter.ai/api/v1/chat/completions` |
-| `OMARCHY_GUARD_STATE_DIR` | `~/.local/state/omarchy-guard` |
-| `OMARCHY_GUARD_HERMES_HOME` | `$HERMES_HOME` or `~/.hermes` |
+| `OMARCHY_GUARD_STATE_DIR` | `$XDG_STATE_HOME/omarchy-guard` or `~/.local/state/omarchy-guard` |
+| `OMARCHY_GUARD_HERMES_HOME` | `$HERMES_HOME` when it looks like a root home, else `~/.hermes` |
 | `HERMES_PROFILE` | `mcpvot` (which profile's `.env` is read for the key) |
 | `OMARCHY_GUARD_BIN` | `hermes-update-guard` |
 | `OPENROUTER_API_KEY` | — read from that profile's `.env` if unset |

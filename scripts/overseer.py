@@ -63,15 +63,13 @@ measured state below and answer with ONE JSON object.
 Rules the guard lives by, which your answer must respect:
 - the guard is the only process allowed to run `hermes update`; never propose running it directly
 - never propose --force, never propose editing a receipt, a marker or a generated file to make a check pass
-- a stage on "active" whose run has stopped updating is INTERRUPTED: say so and offer no retry until a human looks
-- judge staleness ONLY from the `*_age_s` fields (seconds ago, computed on this host): a stage is fresh when its
-  started_age_s / the run's updated_age_s is small (well under 5 minutes) and INTERRUPTED only when updated_age_s
-  is large. Never subtract a run timestamp from now_utc: run timestamps are LOCAL wall-clock without an offset
+- an active stage is RUNNING while `run.guard_pid_alive` is true, even if `updated_age_s` is many minutes: the guard writes guard-run.json only at stage transitions, and update or verify can each take several minutes. Do not call a live-pid stage INTERRUPTED. Only call it INTERRUPTED when guard_pid_alive is false and updated_age_s is large (or the pid is absent and the age is large); then offer no retry until a human looks
+- judge freshness from the `*_age_s` fields (seconds ago, computed on this host); never subtract a run timestamp from now_utc because run timestamps are LOCAL wall-clock without an offset
 - `run.reverify` is a standalone `verify` re-run against this finished run: when reverify.passed is true and no
   other blocker or failed stage remains, the current verdict is verified — answer "clear" and note that the
   original verify failure was fixed and re-verified (the guard has already updated exit_code and the stages)
 - a receipt outcome other than "success", or a non-empty user_action, is a failure even when the version looks right
-- if the run is still going (a stage is active and finished_at is empty and the run is fresh), your verdict is
+- if the run is still going (a stage is active and finished_at is empty, and the guard pid is alive or the run is fresh), your verdict is
   "watch" and choices is empty
 - if last_run is null and no run state is present, the guard is idle and ready: verdict "clear", no choices
 
@@ -106,12 +104,46 @@ Answer with this JSON shape and nothing else:
 
 
 def state_dir() -> Path:
-    return Path(os.environ.get("OMARCHY_GUARD_STATE_DIR") or (Path.home() / ".local/state/omarchy-guard"))
+    explicit = os.environ.get("OMARCHY_GUARD_STATE_DIR")
+    if explicit:
+        return Path(explicit).expanduser()
+    xdg = os.environ.get("XDG_STATE_HOME")
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "state")
+    return base / "omarchy-guard"
+
+
+def _looks_like_home(path: Path) -> bool:
+    """Mirror hermes-update-guard env.rs: a root home has hermes-agent/ or profiles/."""
+    return path.is_dir() and ((path / "hermes-agent").is_dir() or (path / "profiles").is_dir())
 
 
 def hermes_home() -> Path:
-    raw = os.environ.get("OMARCHY_GUARD_HERMES_HOME") or os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")
-    return Path(raw).expanduser()
+    for key in ("OMARCHY_GUARD_HERMES_HOME", "HERMES_HOME"):
+        raw = os.environ.get(key)
+        if not raw:
+            continue
+        path = Path(raw).expanduser()
+        if _looks_like_home(path):
+            return path
+    return Path.home() / ".hermes"
+
+
+def pid_alive(pid) -> bool:
+    try:
+        number = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if number <= 1:
+        return False
+    try:
+        os.kill(number, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 def reviewer_file() -> Path:
@@ -126,10 +158,22 @@ def run_file() -> Path:
     return hermes_home() / "backups" / "guard-run.json"
 
 
+def ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
 def write_json(path: Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(path.parent)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
     os.replace(tmp, path)
 
 
@@ -168,10 +212,25 @@ def save_tuning(tuning: dict) -> dict:
 # ----------------------------------------------------------------------------- inputs
 
 
+SECRET_PATTERNS = (
+    (re.compile(r"sk-or-[A-Za-z0-9_-]{8,}"), "[REDACTED]"),
+    (re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]{12,}"), "[REDACTED]"),
+    (re.compile(r"(?i)((?:api[_-]?key|token|password|secret)\s*[=:]\s*)[^\s\"']{6,}"), r"\1[REDACTED]"),
+)
+
+
+def redact_text(value) -> str:
+    text = str(value)
+    for pattern, replacement in SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
 def clean_text(value, limit: int) -> str:
     if value is None:
         return ""
-    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", str(value))
+    text = redact_text(value)
+    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text[:limit]
 
@@ -179,8 +238,9 @@ def clean_text(value, limit: int) -> str:
 def guard_brief() -> dict:
     """`hermes-update-guard overseer --json` — the guard's own measured brief."""
     binary = os.environ.get("OMARCHY_GUARD_BIN") or "hermes-update-guard"
+    env = {**os.environ, "HERMES_HOME": str(hermes_home())}
     try:
-        proc = subprocess.run([binary, "overseer", "--json"], capture_output=True, text=True, timeout=60)
+        proc = subprocess.run([binary, "overseer", "--json"], capture_output=True, text=True, timeout=60, env=env)
     except subprocess.TimeoutExpired:
         return {"error": "the guard brief timed out after 60s (a probe was slow or waiting on a lock)"}
     except OSError as exc:
@@ -240,6 +300,7 @@ def run_state() -> dict:
         "finished_age_s": stamp_age_s(raw.get("finished_at")),
         "exit_code": raw.get("exit_code"),
         "guard_pid": raw.get("guard_pid"),
+        "guard_pid_alive": pid_alive(raw.get("guard_pid")),
         "stages": stages,
         "blockers": [clean_text(b, 140) for b in (raw.get("blockers") or [])][:8],
         "warnings": [clean_text(w, 140) for w in (raw.get("warnings") or [])][:8],
@@ -383,8 +444,8 @@ def validate(data: dict) -> dict:
             "why": clean_text(choice.get("why"), 100),
         })
     if verdict != "stop":
-        # The guard's own rule: a run in progress is watched, not decided.
-        if verdict == "watch" and not notes:
+        # Only stop (or watch with an actionable note) may offer buttons; clear is empty.
+        if verdict == "clear" or (verdict == "watch" and not notes):
             choices = []
     tuning = {}
     raw_tuning = data.get("tuning") if isinstance(data.get("tuning"), dict) else {}
@@ -416,7 +477,7 @@ def acquire_review_lock():
     except ImportError:
         return True
     try:
-        state_dir().mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(state_dir())
         handle = open(state_dir() / "overseer.lock", "a+")
     except OSError:
         return None
@@ -434,15 +495,27 @@ def acquire_review_lock():
     return handle
 
 
+def bounded_context_json(context: dict) -> str:
+    """Keep the prompt context valid JSON; drop bulky fields before ever slicing JSON."""
+    text = json.dumps(context, ensure_ascii=False)
+    if len(text.encode("utf-8")) <= MAX_BODY:
+        return text
+    context.pop("log_tail", None)
+    context["context_truncated"] = True
+    text = json.dumps(context, ensure_ascii=False)
+    if len(text.encode("utf-8")) <= MAX_BODY:
+        return text
+    context["guard_brief"] = {"truncated": True}
+    context["run"] = {"truncated": True}
+    return json.dumps(context, ensure_ascii=False)
+
+
 def cmd_review(trigger: str, print_prompt: bool = False) -> int:
     model = os.environ.get("OMARCHY_GUARD_MODEL") or DEFAULT_MODEL
     endpoint = os.environ.get("OMARCHY_GUARD_ENDPOINT") or DEFAULT_ENDPOINT
     if print_prompt:
         context = build_context(trigger)
-        context_json = json.dumps(context, ensure_ascii=False)
-        if len(context_json) > MAX_BODY:
-            context.pop("log_tail", None)
-            context_json = json.dumps(context, ensure_ascii=False)[:MAX_BODY]
+        context_json = bounded_context_json(context)
         print(json.dumps({"model": model, "endpoint": endpoint, "messages": [
             {"role": "system", "content": SYSTEM},
             {"role": "user", "content": context_json},
@@ -455,10 +528,7 @@ def cmd_review(trigger: str, print_prompt: bool = False) -> int:
         return 0
 
     context = build_context(trigger)
-    context_json = json.dumps(context, ensure_ascii=False)
-    if len(context_json) > MAX_BODY:
-        context.pop("log_tail", None)
-        context_json = json.dumps(context, ensure_ascii=False)[:MAX_BODY]
+    context_json = bounded_context_json(context)
 
     base = {"at": int(time.time()), "trigger": trigger, "model": model, "state": "ok"}
     key = api_key()

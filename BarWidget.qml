@@ -47,12 +47,21 @@ BarWidget {
   property bool harnessBusy: false
   property bool actionBusy: false
   property bool tuningBusy: false
+  property bool starting: false
+  property double startingSec: 0
+  property bool guardAlive: true
+  property string seenRunId: ""
   property string verifyLine: ""
   property string logTail: ""
   property string pendingTrigger: ""
   property double nowSec: Date.now() / 1000
   property double lastChangeSec: 0
   property bool startedOnce: false
+  readonly property int guardPid: {
+    var doc = root.runDoc || {}
+    var pid = Number(doc.guard_pid)
+    return (isFinite(pid) && pid > 1) ? pid : 0
+  }
 
   readonly property var stageNames: ["preflight", "export", "backup", "update", "verify"]
 
@@ -87,9 +96,11 @@ BarWidget {
     return list.filter(function(b) { return String(b).indexOf("verify:") !== 0 })
   }
 
-  // A run that stopped updating while a stage is active is INTERRUPTED, not running.
-  readonly property bool stalled: root.phase === "running" && root.lastChangeSec > 0
-    && (root.nowSec - root.lastChangeSec) > 90
+  // A run is interrupted only when the guard PID is dead; guard writes state at stage
+  // transitions, so a healthy update or verify can sit unchanged for several minutes.
+  readonly property bool stalled: root.phase === "running" && !root.starting
+    && (root.guardPid > 0 ? !root.guardAlive
+      : (root.lastChangeSec > 0 && (root.nowSec - root.lastChangeSec) > 600))
 
   readonly property int activeIndex: {
     var stages = root.stageList
@@ -238,23 +249,32 @@ BarWidget {
     try { parsed = JSON.parse(raw) } catch (e) { return }
     if (!parsed || typeof parsed !== "object") return
     var before = root.phase
+    var previousRunId = root.seenRunId
     root.runDoc = parsed
     root.lastChangeSec = Date.now() / 1000
+    var rid = String(parsed.run_id || "")
+    if (rid !== "" && rid !== root.seenRunId) root.seenRunId = rid
     var after = root.phase
+    if (root.guardPid > 0) root.guardAlive = true
     // A command-line verify failure from an older run is history once the run is
     // verified again (or a new run starts): do not keep rendering it under the card.
     if (after === "pass" || after === "running") root.verifyLine = ""
-    // First load of the file is history, not a new run: do not spend a harness turn or an
-    // overseer call on a run that already finished. Every later transition is an event.
-    if (before !== "idle" && before !== after) {
+    // The harness is operator-triggered only. The overseer is read-only and may run
+    // automatically, but never before the new run state actually exists.
+    var startedNewRun = false
+    if (root.starting && after === "running" && rid !== "" && rid !== previousRunId) {
+      root.starting = false
+      root.openDashboard()
+      root.kickOverseer("start")
+      startedNewRun = true
+    }
+    if (!startedNewRun && before !== "idle" && before !== after) {
       if (after === "running") {
         root.openDashboard()
         root.kickOverseer("start")
-        root.kickHarness("start")
       } else if (after === "pass" || after === "fail") {
         root.readLog()
         root.kickOverseer("finished")
-        root.kickHarness("finished")
       }
     }
   }
@@ -286,8 +306,11 @@ BarWidget {
   Timer {
     interval: 1000
     repeat: true
-    running: root.opened || root.phase === "running" || root.overseerBusy
-    onTriggered: root.nowSec = Date.now() / 1000
+    running: root.opened || root.phase === "running" || root.overseerBusy || root.starting || root.actionBusy
+    onTriggered: {
+      root.nowSec = Date.now() / 1000
+      if (root.starting && root.nowSec - root.startingSec > 20) root.starting = false
+    }
   }
 
   // Fallback re-read while a run is live: a writer that replaces the file by rename can
@@ -302,13 +325,36 @@ BarWidget {
     }
   }
 
+  Process {
+    id: livenessProcess
+    running: false
+    command: []
+    onExited: function(code) { root.guardAlive = (code === 0) }
+  }
+
+  Timer {
+    interval: 4000
+    repeat: true
+    running: root.phase === "running" && root.guardPid > 0
+    onTriggered: {
+      if (livenessProcess.running) return
+      livenessProcess.command = ["sh", "-c", "kill -0 \"$1\" 2>/dev/null", "sh", String(root.guardPid)]
+      livenessProcess.running = true
+    }
+  }
+
   // ------------------------------------------------------------------ processes
 
   Process {
     id: startProcess
     running: false
     command: []
-    onExited: function(code) { root.readLog() }
+    onExited: function(code) {
+      if (code !== 0) {
+        root.starting = false
+        root.readLog()
+      }
+    }
   }
 
   Process {
@@ -420,19 +466,19 @@ BarWidget {
   }
 
   function startUpdate() {
-    if (root.phase === "running" || startProcess.running) return
+    if (root.starting || root.phase === "running" || startProcess.running || root.actionBusy) return
     var cmd = [root.guardBin, "update", "--detached"]
     var tune = root.tuning || {}
     if (tune.close_desktop !== false) cmd.push("--close-desktop")
     if (tune.no_secrets === true) cmd.push("--no-secrets")
     if (Number(tune.keep) > 0) cmd.push("--keep", String(tune.keep))
+    root.starting = true
+    root.startingSec = Date.now() / 1000
     startProcess.command = cmd
     startProcess.running = true
     root.startedOnce = true
     root.verifyLine = ""
     root.openDashboard()
-    root.kickOverseer("start")
-    root.kickHarness("start")
   }
 
   // The model answers with an action id; the command is ours.
@@ -458,7 +504,7 @@ BarWidget {
     }
     if (action === "quarantine") {
       root.pendingTrigger = "quarantine"
-      actionProcess.command = [root.guardBin, "quarantine", "--apply"]
+      actionProcess.command = [root.guardBin, "quarantine", "--receipts", "--apply"]
       actionProcess.running = true
       return
     }
@@ -543,6 +589,10 @@ BarWidget {
       root.nowSec = Date.now() / 1000
       return JSON.stringify({
         phase: root.phase,
+        starting: root.starting,
+        stalled: root.stalled,
+        guardPid: root.guardPid,
+        guardPidAlive: root.guardAlive,
         verifyLine: root.verifyLine,
         overseerBusy: root.overseerBusy,
         actionRunning: actionProcess.running,
@@ -688,8 +738,11 @@ BarWidget {
           horizontalPadding: 12
           verticalPadding: 8
           bordered: true
-          text: (root.phase === "running" && !root.stalled) ? "RUNNING \u2026" : "\u25B6  START GUARDED UPDATE"
-          foreground: (root.phase === "running" || root.stalled) ? root.faint : root.cyan
+          text: root.starting ? "STARTING \u2026"
+            : (root.phase === "running" && !root.stalled) ? "RUNNING \u2026"
+            : root.stalled ? "INTERRUPTED \u2014 SEE LOG"
+            : "\u25B6  START GUARDED UPDATE"
+          foreground: (root.phase === "running" || root.stalled || root.starting) ? root.faint : root.cyan
           accent: root.cyan
           tooltipText: "hermes-update-guard update --detached"
             + (((root.tuning || {}).close_desktop !== false) ? " --close-desktop" : "")
@@ -730,7 +783,7 @@ BarWidget {
           text: root.harnessBusy ? "\u2026" : "HARNESS"
           foreground: root.harnessBusy ? root.amber : root.ink
           accent: root.cyan
-          tooltipText: "Ask the Hermes Agent harness to supervise this run and apply safe fixes (scripts/harness.py)"
+          tooltipText: "Ask the Hermes Agent harness to supervise this run manually (scripts/harness.py; no auto-retry or bless)"
           onClicked: root.kickHarness("manual")
         }
       }
@@ -741,7 +794,7 @@ BarWidget {
           || (root.runDoc && (root.runDoc.warnings || []).length > 0) || root.stalled
         textFormat: Text.PlainText
         text: root.stalled
-          ? "Stage \u201C" + (root.activeIndex >= 0 ? root.stageList[root.activeIndex].name : "?") + "\u201D stopped updating \u2014 the guard pid may be gone. Do not retry before looking at the log."
+          ? "Stage \u201C" + (root.activeIndex >= 0 ? root.stageList[root.activeIndex].name : "?") + "\u201D has not changed and the guard pid is not alive. Do not retry before looking at the log."
           : root.verifyLine !== "" ? root.verifyLine
           : (root.blockerList.length > 0 ? "\u2716 " + root.blockerList[0]
              : "\u26A0 " + ((root.runDoc.warnings || [])[0] || ""))

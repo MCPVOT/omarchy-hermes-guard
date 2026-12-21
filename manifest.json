@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "mcpvot.guard",
   "name": "Hermes guard",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": "MCPVOT",
   "license": "MIT",
   "description": "Start a guarded Hermes Agent update from the bar: a live stage rail, the guard's own blockers, and a DeepSeek overseer that reads the measured state, names what is wrong and offers the next move.",
