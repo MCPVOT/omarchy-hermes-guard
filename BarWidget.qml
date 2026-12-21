@@ -147,21 +147,26 @@ BarWidget {
   // A reading is about the state at the moment it was taken. Show its age, and never offer its
   // buttons while a run is live: they were written for a state that has already moved.
   readonly property bool choicesStale: root.phase === "running"
-  readonly property string overseerAge: root.ageOf(root.overseer && root.overseer.at)
+  readonly property string overseerAge: root.ageOf(root.overseer && root.overseer.at, root.nowSec)
 
   readonly property string harnessStatus: String((root.harness || {}).status || "")
   readonly property color harnessColor: root.harnessStatus === "clear" || root.harnessStatus === "fixed" || root.harnessStatus === "verified" || root.harnessStatus === "ok" ? root.green
     : root.harnessStatus === "blocked" || root.harnessStatus === "failed" || root.harnessStatus === "error" ? root.red
     : root.harnessStatus === "watching" ? root.amber
     : root.dim
-  readonly property string harnessAge: root.ageOf(root.harness && root.harness.at)
+  readonly property string harnessAge: root.ageOf(root.harness && root.harness.at, root.nowSec)
   readonly property var harnessNotes: (root.harness && root.harness.notes) ? root.harness.notes : []
   readonly property var harnessActions: (root.harness && root.harness.actions) ? root.harness.actions : []
 
-  function ageOf(raw) {
+  // The `now` argument is deliberately a binding dependency: QML does not re-evaluate
+  // a binding just because the clock moved. Callers pass root.nowSec, which the 1 s
+  // timer updates while the card is open or a run is live.
+  function ageOf(raw, now) {
     var sec = Number(raw)
     if (!raw || isNaN(sec) || sec <= 0) return ""
-    var s = Math.max(0, Math.round(Date.now() / 1000 - sec))
+    var current = Number(now)
+    if (!isFinite(current) || current <= 0) current = Date.now() / 1000
+    var s = Math.max(0, Math.round(current - sec))
     if (s < 60) return "just now"
     if (s < 5400) return Math.round(s / 60) + " min ago"
     return Math.round(s / 3600) + " h ago"
@@ -178,7 +183,7 @@ BarWidget {
     if (!rv || rv.passed !== true) return ""
     var t = Date.parse(rv.at)
     if (isNaN(t)) return "re-verified"
-    return "re-verified " + root.ageOf(Math.floor(t / 1000))
+    return "re-verified " + root.ageOf(Math.floor(t / 1000), root.nowSec)
   }
 
   readonly property string logPath: {
@@ -535,6 +540,7 @@ BarWidget {
     function launch(): string { root.startUpdate(); return root.phase === "running" ? "running" : "started" }
     function dashboard(): string { root.openDashboard(); return "opened" }
     function state(): string {
+      root.nowSec = Date.now() / 1000
       return JSON.stringify({
         phase: root.phase,
         verifyLine: root.verifyLine,
@@ -556,6 +562,7 @@ BarWidget {
     var next = force === true ? true : !root.opened
     root.opened = next
     if (next) {
+      root.nowSec = Date.now() / 1000
       runFile.reload()
       overseerWatcher.reload()
       harnessWatcher.reload()
