@@ -259,7 +259,7 @@ BarWidget {
     // A command-line verify failure from an older run is history once the run is
     // verified again (or a new run starts): do not keep rendering it under the card.
     if (after === "pass" || after === "running") root.verifyLine = ""
-    // The harness is operator-triggered only. The overseer is read-only and may run
+    // OpenCode is operator-triggered only. The DeepSeek overseer is read-only and may run
     // automatically, but never before the new run state actually exists.
     var startedNewRun = false
     if (root.starting && after === "running" && rid !== "" && rid !== previousRunId) {
