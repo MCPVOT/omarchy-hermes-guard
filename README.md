@@ -161,11 +161,32 @@ run is live"; the allowlist is the part that is enforced.
 | --- | --- |
 | `OMARCHY_GUARD_MODEL` | `deepseek/deepseek-v4.1-flash-1214` |
 | `OMARCHY_GUARD_ENDPOINT` | `https://openrouter.ai/api/v1/chat/completions` |
+| `OMARCHY_GUARD_API_KEY` | explicit cloud key override (never printed) |
+| `OMARCHY_GUARD_LOCAL_KEY` | bearer sent to a loopback endpoint (default `local`; cloud key is never sent there) |
+| `OMARCHY_GUARD_TIMEOUT_S` | 45 cloud / 70 loopback (override) |
+| `OMARCHY_GUARD_MAX_TOKENS` | 900 cloud / 512 loopback (override) |
 | `OMARCHY_GUARD_STATE_DIR` | `$XDG_STATE_HOME/omarchy-guard` or `~/.local/state/omarchy-guard` |
 | `OMARCHY_GUARD_HERMES_HOME` | `$HERMES_HOME` when it looks like a root home, else `~/.hermes` |
 | `HERMES_PROFILE` | `mcpvot` (which profile's `.env` is read for the key) |
 | `OMARCHY_GUARD_BIN` | `hermes-update-guard` |
 | `OPENROUTER_API_KEY` | — read from that profile's `.env` if unset |
+
+### Optional local iGPU mode (draft / fallback)
+
+The overseer can call the EVO-X2 utility lane instead of OpenRouter by pointing it at loopback;
+no cloud key is required or sent there, the timeout defaults to 70 s, max_tokens to 512, and the
+log tail is trimmed to 8 lines:
+
+```bash
+export OMARCHY_GUARD_ENDPOINT=http://127.0.0.1:8082/v1/chat/completions
+export OMARCHY_GUARD_MODEL=local-utility
+python3 scripts/overseer.py review --trigger manual
+```
+
+Local Qwen3-8B is fast (~8 s for a 3k-token prompt) and returns valid JSON, but its state reading
+is weaker than cloud `deepseek-v4.1-flash-1214` (tested: repeated an old 46-drift log count while
+the current reverify had 4). Keep the default cloud model for safety-critical verdicts; use local
+only as an explicit draft/fallback and verify its reading.
 
 ## Fine-tune
 

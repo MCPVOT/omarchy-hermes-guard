@@ -40,6 +40,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -52,7 +53,11 @@ ACTIONS = ("retry", "quarantine", "verify", "open_log", "harness", "stop")
 KEEP_CHOICES = (0, 1, 2, 3, 5, 10)
 MAX_BODY = 24_000          # bytes of state we are willing to send
 MAX_LOG_LINES = 24
+LOCAL_LOG_LINES = 8        # small local models are easily distracted by stale log lines
 TIMEOUT_S = 45
+LOCAL_TIMEOUT_S = 70
+MAX_TOKENS = 900
+LOCAL_MAX_TOKENS = 512
 
 DEFAULT_TUNING = {"keep": 0, "no_secrets": False, "close_desktop": True}
 
@@ -65,6 +70,7 @@ Rules the guard lives by, which your answer must respect:
 - never propose --force, never propose editing a receipt, a marker or a generated file to make a check pass
 - an active stage is RUNNING while `run.guard_pid_alive` is true, even if `updated_age_s` is many minutes: the guard writes guard-run.json only at stage transitions, and update or verify can each take several minutes. Do not call a live-pid stage INTERRUPTED. Only call it INTERRUPTED when guard_pid_alive is false and updated_age_s is large (or the pid is absent and the age is large); then offer no retry until a human looks
 - judge freshness from the `*_age_s` fields (seconds ago, computed on this host); never subtract a run timestamp from now_utc because run timestamps are LOCAL wall-clock without an offset
+- trust `guard_brief.reverify` / `run.reverify` and the run fields for CURRENT status and drift counts; `log_tail` may contain lines from older runs — never repeat a stale count from log_tail when it disagrees with the current run/reverify state
 - `run.reverify` is a standalone `verify` re-run against this finished run: when reverify.passed is true and no
   other blocker or failed stage remains, the current verdict is verified — answer "clear" and note that the
   original verify failure was fixed and re-verified (the guard has already updated exit_code and the stages)
@@ -314,16 +320,43 @@ def run_state() -> dict:
     }
 
 
+def endpoint_is_local(endpoint: str) -> bool:
+    """True when the endpoint points at this machine (loopback only)."""
+    try:
+        host = (urllib.parse.urlsplit(endpoint).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def model_timeout() -> int:
+    raw = (os.environ.get("OMARCHY_GUARD_TIMEOUT_S") or "").strip()
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    endpoint = os.environ.get("OMARCHY_GUARD_ENDPOINT") or DEFAULT_ENDPOINT
+    return LOCAL_TIMEOUT_S if endpoint_is_local(endpoint) else TIMEOUT_S
+
+
+def model_max_tokens() -> int:
+    raw = (os.environ.get("OMARCHY_GUARD_MAX_TOKENS") or "").strip()
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    endpoint = os.environ.get("OMARCHY_GUARD_ENDPOINT") or DEFAULT_ENDPOINT
+    return LOCAL_MAX_TOKENS if endpoint_is_local(endpoint) else MAX_TOKENS
+
+
 def log_tail(log_path: str | None) -> str:
     candidates = []
     if log_path:
         candidates.append(Path(str(log_path)))
     candidates.append(hermes_home() / "backups" / "guard-update.log")
+    endpoint = os.environ.get("OMARCHY_GUARD_ENDPOINT") or DEFAULT_ENDPOINT
+    limit = LOCAL_LOG_LINES if endpoint_is_local(endpoint) else MAX_LOG_LINES
     for path in candidates:
         try:
             if path.is_file():
                 lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-                return "\n".join(clean_text(line, 200) for line in lines[-MAX_LOG_LINES:])
+                return "\n".join(clean_text(line, 200) for line in lines[-limit:])
         except OSError:
             continue
     return ""
@@ -352,7 +385,14 @@ def build_context(trigger: str) -> dict:
 # ----------------------------------------------------------------------------- model
 
 
-def api_key() -> str:
+def api_key(endpoint: str = DEFAULT_ENDPOINT) -> str:
+    explicit = (os.environ.get("OMARCHY_GUARD_API_KEY") or "").strip()
+    if explicit:
+        return explicit
+    if endpoint_is_local(endpoint):
+        # Local OpenAI-compatible lanes (llama-server) need any non-empty bearer or none.
+        # Never send the cloud OpenRouter key to a loopback endpoint.
+        return (os.environ.get("OMARCHY_GUARD_LOCAL_KEY") or "local").strip() or "local"
     env = (os.environ.get("OPENROUTER_API_KEY") or "").strip()
     if env:
         return env
@@ -373,14 +413,14 @@ def api_key() -> str:
 
 
 def call_model(messages: list[dict], model: str, endpoint: str, key: str) -> str:
-    body = {"model": model, "messages": messages, "temperature": 0.2, "max_tokens": 900}
+    body = {"model": model, "messages": messages, "temperature": 0.2, "max_tokens": model_max_tokens()}
     headers = {"Content-Type": "application/json", "HTTP-Referer": "https://github.com/MCPVOT/omarchy-hermes-guard",
                "X-Title": PLUGIN}
     if key:
         headers["Authorization"] = f"Bearer {key}"
     payload = json.dumps(body).encode("utf-8")
     request = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
-    with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:
+    with urllib.request.urlopen(request, timeout=model_timeout()) as response:
         raw = response.read(200_000).decode("utf-8", "replace")
     data = json.loads(raw)
     choices = data.get("choices") or []
@@ -531,7 +571,7 @@ def cmd_review(trigger: str, print_prompt: bool = False) -> int:
     context_json = bounded_context_json(context)
 
     base = {"at": int(time.time()), "trigger": trigger, "model": model, "state": "ok"}
-    key = api_key()
+    key = api_key(endpoint)
     if not key and endpoint == DEFAULT_ENDPOINT:
         write_json(reviewer_file(), {**base, "verdict": "unknown", "headline": "no model key",
                                      "error": "OPENROUTER_API_KEY not found", "notes": [], "choices": [], "tuning": {}})
