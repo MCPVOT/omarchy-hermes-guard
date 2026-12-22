@@ -20,8 +20,8 @@ omarchy bar put mcpvot.guard --section right
 
 Requirements:
 
-- [`hermes-update-guard`](https://github.com/MCPVOT/hermes-update-guard) on `PATH` (the plugin was
-  built against 0.8.8; anything that has `overseer --json` and `guard-run.json` works)
+- [`hermes-update-guard`](https://github.com/MCPVOT/hermes-update-guard) on `PATH` (built against
+  **0.8.9**, which adds `status --json`; older binaries still work with the widget's file fallback)
 - `python3` (the overseer bridge is stdlib-only — no pip install)
 - an OpenRouter key: `OPENROUTER_API_KEY` in the environment, `~/.hermes/profiles/mcpvot/.env` or
   `~/.hermes/.env`. The model defaults to `deepseek/deepseek-v4.1-flash-1214`.
@@ -98,7 +98,7 @@ with tools and a bounded budget (`scripts/harness.py`; OpenCode CLI `opencode ru
 
 1. builds a compact brief from `hermes-update-guard overseer --json`, `guard-run.json`, the recent
    log tail and the tuning file
-2. runs OpenCode (`opencode run --auto --archived --model openrouter/deepseek/deepseek-v4.1-flash-1214#high --title … <prompt>`)
+2. runs OpenCode (`opencode run --auto --archived --model openrouter/deepseek/deepseek-v4.1-flash-1214#high --title … --file <brief> "Follow the attached guard brief exactly…"`)
    or, for the Hermes backend, `hermes chat --query-file … --oneshot --quiet --yolo --max-turns N --run-budget S`
 3. parses the final JSON verdict and writes `~/.local/state/omarchy-guard/harness.json`
    (also read by the dashboard window)
@@ -109,6 +109,32 @@ The prompt carries the guard's hard rules: never run raw `hermes update` / `--fo
 receipts/markers to fake a pass, never touch an active run, no gateway restarts mid-update. Safe
 fixes it may run: `quarantine --apply`, `verify`, low-risk local repairs, and at most one guarded
 retry after a fix. Every command it runs is listed in `actions`.
+
+**Safety around the agent run:** the brief is passed as a 0600 attached file, not in argv;
+`harness.log` is redacted and rotates at 2 MB; timeouts kill the whole process group; and the
+agent runs under `systemd-run --user --scope -p CPUQuota=200%` on Linux. Before launching, both
+the widget and `harness.py` read Tctl from hwmon and refuse to start at **≥ 70 °C** (warn ≥ 55 °C).
+Overrides: `OMARCHY_GUARD_IGNORE_THERMAL=1`, `OMARCHY_GUARD_THERMAL_BLOCK_C=<C>`,
+`OMARCHY_GUARD_CPU_QUOTA=<systemd quota>`, `OMARCHY_GUARD_NO_CPU_SCOPE=1`.
+
+## Status contract and liveness
+
+The guard now exposes one read-only contract:
+
+```bash
+hermes-update-guard status --json   # schema_version 1
+```
+
+It returns `phase`, the last `run` (with `guard_pid_alive`, and `guard_pid_verified` from
+`/proc/<pid>/cmdline`, never a recycled PID; a finished run is always `alive=false`), `baseline`
+age, the proven `backup` target (device, fstype, mount, free bytes, or a refusal reason), and
+`thermal.tctl_c`. The widget polls it while open or while a run is live (5 s) and uses it for:
+
+- **PID truth** — whether a run is actually alive or interrupted
+- **Tctl badge** in the header (green < 55 °C, amber 55–70 °C, red ≥ 70 °C)
+- **pre-launch thermal gate** — START and OPENCODE refuse above 70 °C unless overridden
+- **CPU-quota wrapper** — START runs `hermes-update-guard update --detached` inside
+  `systemd-run --user --scope -p CPUQuota=200%` (plus `--close-desktop` / tuning flags)
 
 ## The overseer
 
@@ -233,10 +259,17 @@ bind = SUPER, U, exec, omarchy-shell mcpvot.guard launch
 ## Development
 
 ```bash
+./scripts/check.sh                                # compile, unit tests, manifest, installed parity
+python3 -m unittest discover -s tests -p 'test_*.py' -v
 omarchy plugin validate ./omarchy-hermes-guard
 omarchy agent look plugin ./omarchy-hermes-guard --out preview.png
 python3 scripts/overseer.py --print-prompt        # dry run: what would be sent
 python3 scripts/overseer.py review --trigger manual
 ```
+
+Tests cover the OpenCode parser (including prompt-schema and tool-JSON traps), null-field
+validation, log redaction, thermal blocking and scope fallback. `scripts/check.sh` also fails if
+the visible UI regresses to the old “harness” wording or if the installed plugin differs from the
+repo.
 
 MIT · MCPVOT · the guard itself lives in [MCPVOT/hermes-update-guard](https://github.com/MCPVOT/hermes-update-guard)

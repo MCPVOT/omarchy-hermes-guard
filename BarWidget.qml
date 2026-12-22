@@ -49,7 +49,11 @@ BarWidget {
   property bool tuningBusy: false
   property bool starting: false
   property double startingSec: 0
-  property bool guardAlive: true
+  property bool guardAlive: false
+  property bool guardPidVerified: false
+  property var statusDoc: ({})
+  property bool statusBusy: false
+  property double statusAt: 0
   property string seenRunId: ""
   property string verifyLine: ""
   property string logTail: ""
@@ -64,6 +68,15 @@ BarWidget {
   }
 
   readonly property var stageNames: ["preflight", "export", "backup", "update", "verify"]
+
+  // Snapshot from `hermes-update-guard status --json` (schema_version 1). Older
+  // guard binaries fall back to the file-derived state without breaking the panel.
+  readonly property real tctlC: {
+    var t = root.statusDoc && root.statusDoc.thermal ? root.statusDoc.thermal.tctl_c : null
+    return (typeof t === "number" && isFinite(t)) ? t : -1
+  }
+  readonly property string thermalText: root.tctlC >= 0 ? ("Tctl " + root.tctlC.toFixed(1) + "\u00B0C") : ""
+  readonly property color thermalColor: root.tctlC >= 70 ? root.red : root.tctlC >= 55 ? root.amber : root.green
 
   function expand(path) {
     return String(path).replace(/^~/, root.homeDir)
@@ -255,7 +268,13 @@ BarWidget {
     var rid = String(parsed.run_id || "")
     if (rid !== "" && rid !== root.seenRunId) root.seenRunId = rid
     var after = root.phase
-    if (root.guardPid > 0) root.guardAlive = true
+    if (parsed.finished_at) {
+      root.guardAlive = false
+      root.guardPidVerified = false
+    } else if (root.guardPid > 0) {
+      // A fresh/live record starts optimistic; the verified liveness probe below clears it.
+      root.guardAlive = true
+    }
     // A command-line verify failure from an older run is history once the run is
     // verified again (or a new run starts): do not keep rendering it under the card.
     if (after === "pass" || after === "running") root.verifyLine = ""
@@ -265,6 +284,7 @@ BarWidget {
     if (root.starting && after === "running" && rid !== "" && rid !== previousRunId) {
       root.starting = false
       root.openDashboard()
+      root.readStatus()
       root.kickOverseer("start")
       startedNewRun = true
     }
@@ -274,6 +294,7 @@ BarWidget {
         root.kickOverseer("start")
       } else if (after === "pass" || after === "fail") {
         root.readLog()
+        root.readStatus()
         root.kickOverseer("finished")
       }
     }
@@ -287,6 +308,27 @@ BarWidget {
   function applyHarness(raw) {
     if (!raw || String(raw).trim() === "") { root.harness = ({}); return }
     try { root.harness = JSON.parse(raw) } catch (e) { root.harness = ({}) }
+  }
+
+  function applyStatus(raw) {
+    if (!raw || String(raw).trim() === "") return
+    var parsed
+    try { parsed = JSON.parse(raw) } catch (e) { return }
+    if (!parsed || typeof parsed !== "object") return
+    root.statusDoc = parsed
+    root.statusAt = Date.now() / 1000
+    var run = parsed.run || {}
+    if (run && run.guard_pid) {
+      if (run.finished_at) {
+        root.guardAlive = false
+        root.guardPidVerified = false
+      } else {
+        if (typeof run.guard_pid_alive === "boolean") root.guardAlive = run.guard_pid_alive
+        if (typeof run.guard_pid_verified === "boolean") root.guardPidVerified = run.guard_pid_verified
+      }
+    } else {
+      root.guardPidVerified = false
+    }
   }
 
   function applyTuning(raw) {
@@ -338,9 +380,20 @@ BarWidget {
     running: root.phase === "running" && root.guardPid > 0
     onTriggered: {
       if (livenessProcess.running) return
-      livenessProcess.command = ["sh", "-c", "kill -0 \"$1\" 2>/dev/null", "sh", String(root.guardPid)]
+      // Verify the PID is actually a guard process, not a recycled PID. On Linux
+      // /proc/<pid>/cmdline is the proof; fall back to kill -0 where /proc is absent.
+      livenessProcess.command = ["sh", "-c", "p=\"$1\"; if [ -r \"/proc/$p/cmdline\" ]; then tr '\\0' ' ' < \"/proc/$p/cmdline\" | grep -q \"hermes-update-guard\"; else kill -0 \"$p\" 2>/dev/null; fi", "sh", String(root.guardPid)]
       livenessProcess.running = true
     }
+  }
+
+  // Refresh the guard's single machine-readable snapshot while the panel is open
+  // (or a run is live): PID liveness, backup target, baseline age and Tctl.
+  Timer {
+    interval: 5000
+    repeat: true
+    running: root.opened || root.phase === "running"
+    onTriggered: root.readStatus()
   }
 
   // ------------------------------------------------------------------ processes
@@ -350,6 +403,7 @@ BarWidget {
     running: false
     command: []
     onExited: function(code) {
+      root.readStatus()
       if (code !== 0) {
         root.starting = false
         root.readLog()
@@ -365,6 +419,7 @@ BarWidget {
     onExited: function(code) {
       root.overseerBusy = false
       overseerWatcher.reload()
+      root.readStatus()
     }
   }
 
@@ -379,6 +434,22 @@ BarWidget {
   }
 
   Process {
+    id: statusProcess
+    running: false
+    command: []
+    onRunningChanged: root.statusBusy = running
+    onExited: function(code) { root.statusBusy = false }
+    stdout: StdioCollector {
+      id: statusOut
+      waitForEnd: true
+      onStreamFinished: {
+        var out = String(statusOut.text || "").trim()
+        if (out !== "") root.applyStatus(out)
+      }
+    }
+  }
+
+  Process {
     id: harnessProcess
     running: false
     command: []
@@ -387,6 +458,7 @@ BarWidget {
       root.harnessBusy = false
       harnessWatcher.reload()
       runFile.reload()
+      root.readStatus()
     }
   }
 
@@ -399,6 +471,7 @@ BarWidget {
       root.actionBusy = false
       runFile.reload()
       overseerWatcher.reload()
+      root.readStatus()
       root.readLog()
       if (root.pendingTrigger !== "") {
         var trigger = root.pendingTrigger
@@ -407,10 +480,11 @@ BarWidget {
       }
     }
     stdout: StdioCollector {
+      id: actionOut
       waitForEnd: true
       onStreamFinished: {
-        var text = String(text || "").trim()
-        if (text !== "") root.verifyLine = text.split("\n").slice(-3).join(" · ").slice(0, 240)
+        var out = String(actionOut.text || "").trim()
+        if (out !== "") root.verifyLine = out.split("\n").slice(-3).join(" · ").slice(0, 240)
       }
     }
   }
@@ -447,6 +521,27 @@ BarWidget {
     logProcess.running = true
   }
 
+  function readStatus() {
+    if (statusProcess.running) return
+    statusProcess.command = [root.guardBin, "status", "--json"]
+    statusProcess.running = true
+  }
+
+  function thermalGate() {
+    if (Quickshell.env("OMARCHY_GUARD_IGNORE_THERMAL") === "1") return false
+    if (root.tctlC >= 70) {
+      root.verifyLine = "thermal guard: Tctl " + root.tctlC.toFixed(1) + "\u00B0C \u2265 70\u00B0C \u2014 wait for cooldown"
+      return true
+    }
+    return false
+  }
+
+  function scopedCommand(base) {
+    if (Quickshell.env("OMARCHY_GUARD_NO_CPU_SCOPE") === "1") return base
+    var quota = Quickshell.env("OMARCHY_GUARD_CPU_QUOTA") || "200%"
+    return ["systemd-run", "--user", "--scope", "-q", "--collect", "-p", "CPUQuota=" + quota, "--"].concat(base)
+  }
+
   function kickOverseer(trigger) {
     if (overseerProcess.running) return
     overseerProcess.command = ["python3", root.bridge, "review", "--trigger", trigger]
@@ -455,6 +550,7 @@ BarWidget {
 
   function kickHarness(trigger) {
     if (harnessProcess.running) return
+    if (root.thermalGate()) return
     harnessProcess.command = ["python3", root.harnessBridge, "run", "--trigger", trigger]
     harnessProcess.running = true
   }
@@ -467,6 +563,7 @@ BarWidget {
 
   function startUpdate() {
     if (root.starting || root.phase === "running" || startProcess.running || root.actionBusy) return
+    if (root.thermalGate()) return
     var cmd = [root.guardBin, "update", "--detached"]
     var tune = root.tuning || {}
     if (tune.close_desktop !== false) cmd.push("--close-desktop")
@@ -474,7 +571,7 @@ BarWidget {
     if (Number(tune.keep) > 0) cmd.push("--keep", String(tune.keep))
     root.starting = true
     root.startingSec = Date.now() / 1000
-    startProcess.command = cmd
+    startProcess.command = root.scopedCommand(cmd)
     startProcess.running = true
     root.startedOnce = true
     root.verifyLine = ""
@@ -593,6 +690,12 @@ BarWidget {
         stalled: root.stalled,
         guardPid: root.guardPid,
         guardPidAlive: root.guardAlive,
+        guardPidVerified: root.guardPidVerified,
+        runId: (root.runDoc || {}).run_id || null,
+        tctlC: root.tctlC >= 0 ? root.tctlC : null,
+        thermalText: root.thermalText,
+        statusAt: root.statusAt,
+        statusBusy: root.statusBusy,
         verifyLine: root.verifyLine,
         overseerBusy: root.overseerBusy,
         actionRunning: actionProcess.running,
@@ -617,6 +720,7 @@ BarWidget {
       overseerWatcher.reload()
       harnessWatcher.reload()
       tuningWatcher.reload()
+      root.readStatus()
       if (root.phase === "pass") root.verifyLine = ""
       root.readLog()
     }
@@ -666,14 +770,25 @@ BarWidget {
             font.letterSpacing: 0.6
           }
         }
-        Text {
-          textFormat: Text.PlainText
-          text: (root.runDoc && root.runDoc.version) ? ("v" + root.runDoc.version) : ""
-          color: root.faint
-          font.family: Style.font.family
-          font.pixelSize: Style.font.bodySmall
+        Row {
           anchors.right: parent.right
-          y: 4
+          y: 2
+          spacing: Style.space(6)
+          Text {
+            textFormat: Text.PlainText
+            visible: root.thermalText !== ""
+            text: root.thermalText
+            color: root.thermalColor
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+          }
+          Text {
+            textFormat: Text.PlainText
+            text: (root.runDoc && root.runDoc.version) ? ("v" + root.runDoc.version) : ""
+            color: root.faint
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+          }
         }
       }
 

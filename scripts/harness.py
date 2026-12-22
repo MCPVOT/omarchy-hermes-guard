@@ -49,6 +49,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -103,8 +104,11 @@ def tuning_file() -> Path:
 
 SECRET_PATTERNS = (
     (re.compile(r"sk-or-[A-Za-z0-9_-]{8,}"), "[REDACTED]"),
+    (re.compile(r"sk-[A-Za-z0-9_-]{16,}"), "[REDACTED]"),
     (re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]{12,}"), "[REDACTED]"),
+    (re.compile(r"(?i)(authorization\s*[:=]\s*)(?:bearer\s+)?[^\s\"']+"), r"\1[REDACTED]"),
     (re.compile(r"(?i)((?:api[_-]?key|token|password|secret)\s*[=:]\s*)[^\s\"']{6,}"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)((?:[A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD))\s*=\s*)[^\s\"']{6,}"), r"\1[REDACTED]"),
 )
 
 
@@ -113,6 +117,127 @@ def redact_text(value) -> str:
     for pattern, replacement in SECRET_PATTERNS:
         text = pattern.sub(replacement, text)
     return text
+
+
+def read_tctl_c() -> float | None:
+    """Read Linux hwmon Tctl (°C), preferring a label named Tctl; None if unavailable."""
+    base = Path("/sys/class/hwmon")
+    if not base.is_dir():
+        return None
+    fallback = None
+    for entry in sorted(base.glob("hwmon*")):
+        try:
+            name = (entry / "name").read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if name not in ("k10temp", "zenpower", "k8temp"):
+            continue
+        for idx in range(1, 13):
+            try:
+                raw = (entry / f"temp{idx}_input").read_text(encoding="utf-8").strip()
+                celsius = int(raw) / 1000.0
+            except (OSError, ValueError):
+                continue
+            try:
+                label = (entry / f"temp{idx}_label").read_text(encoding="utf-8").strip()
+            except OSError:
+                label = ""
+            if label.lower() == "tctl":
+                return celsius
+            if idx == 1 and name == "k10temp" and fallback is None:
+                fallback = celsius
+    return fallback
+
+
+def thermal_limit_c() -> float:
+    try:
+        return float(os.environ.get("OMARCHY_GUARD_THERMAL_BLOCK_C") or 70.0)
+    except ValueError:
+        return 70.0
+
+
+def thermal_block() -> float | None:
+    """Return the current Tctl if it is at/above the block limit, else None."""
+    if os.environ.get("OMARCHY_GUARD_IGNORE_THERMAL") == "1":
+        return None
+    tctl = read_tctl_c()
+    if tctl is not None and tctl >= thermal_limit_c():
+        return tctl
+    return None
+
+
+def scoped_command(cmd: list[str]) -> list[str]:
+    """Run the agent inside a CPU-quota scope on Linux so a tool loop cannot cook the host."""
+    if os.environ.get("OMARCHY_GUARD_NO_CPU_SCOPE") == "1" or not sys.platform.startswith("linux"):
+        return cmd
+    systemd_run = shutil.which("systemd-run")
+    if not systemd_run:
+        return cmd
+    quota = (os.environ.get("OMARCHY_GUARD_CPU_QUOTA") or "200%").strip()
+    return [systemd_run, "--user", "--scope", "-q", "--collect", "-p", f"CPUQuota={quota}", "--", *cmd]
+
+
+def run_captured(cmd: list[str], timeout: int, env=None, cwd=None) -> tuple[int, str]:
+    """Run with an output timeout; kill the whole process group on expiry.
+
+    A plain subprocess.run(timeout=...) kills only the direct child and can leave the
+    OpenCode CLI's descendants behind. start_new_session + killpg closes that gap.
+    """
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            cwd=cwd,
+            start_new_session=(os.name == "posix"),
+        )
+    except OSError as exc:
+        return -1, f"could not launch: {exc}"
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return proc.returncode or 0, (out or "") + ("\n" + (err or "") if err else "")
+    except subprocess.TimeoutExpired:
+        if os.name == "posix":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            out, err = proc.communicate(timeout=10)
+        except Exception:
+            out, err = "", ""
+        raw = (out or "") + ("\n" + (err or "") if err else "")
+        return -1, raw + f"\nharness timed out after {timeout}s"
+
+
+def append_log(text: str) -> None:
+    """Append a redacted log entry, rotating past 2 MB and keeping the file 0600."""
+    try:
+        ensure_private_dir(log_file().parent)
+        lf = log_file()
+        if lf.exists() and lf.stat().st_size > 2_000_000:
+            try:
+                os.replace(lf, lf.with_name(lf.name + ".1"))
+            except OSError:
+                pass
+        with open(lf, "a", encoding="utf-8") as fh:
+            fh.write(redact_text(text))
+        try:
+            os.chmod(lf, 0o600)
+        except OSError:
+            pass
+    except OSError:
+        pass
 
 
 def clean_text(value, limit=240) -> str:
@@ -906,16 +1031,41 @@ def cmd_run(job: str, trigger: str, query: str, print_prompt: bool = False) -> i
     base = {"at": int(time.time()), "trigger": trigger, "agent": backend, "job": job}
     budget = int(os.environ.get("OMARCHY_GUARD_HARNESS_BUDGET") or spec["budget"])
     turns = int(os.environ.get("OMARCHY_GUARD_HARNESS_TURNS") or spec["turns"])
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    tctl = read_tctl_c()
+    blocked_tctl = thermal_block()
+    if blocked_tctl is not None:
+        doc = {
+            **base,
+            "status": "blocked",
+            "headline": f"thermal guard: Tctl {blocked_tctl:.1f}°C >= {thermal_limit_c():.0f}°C — wait for cooldown",
+            "actions": [],
+            "notes": [
+                f"thermal preflight blocked {backend} before launch; start at <= 55°C",
+                "override: OMARCHY_GUARD_IGNORE_THERMAL=1 (not recommended)",
+            ],
+            "state": "blocked",
+            "session_id": "",
+            "duration_s": 0,
+            "thermal_c": round(blocked_tctl, 1),
+        }
+        write_atomic(harness_file(job), json.dumps(doc, ensure_ascii=False, indent=1))
+        append_log(f"\n=== harness {stamp} job={job} trigger={trigger} thermal-block tctl={blocked_tctl:.1f} ===\n")
+        return 0
+
     prompt_path = state_dir() / f"harness-prompt-{job}.txt"
     write_atomic(prompt_path, prompt)
 
     env = {**os.environ, "HERMES_HOME": str(hermes_home())}
     if backend == "opencode":
+        # Pass the brief by attached file (0600) instead of argv: /proc/<pid>/cmdline
+        # is world-readable and the brief can be large.
         cmd = [
             opencode_bin(), "run", "--auto", "--archived",
             "--model", opencode_model(),
             "--title", f"hermes-guard {job} {trigger}",
-            prompt,
+            "--file", str(prompt_path),
+            "Follow the attached guard brief exactly. Return ONLY the required JSON verdict as your final message.",
         ]
     else:
         cmd = [
@@ -923,31 +1073,15 @@ def cmd_run(job: str, trigger: str, query: str, print_prompt: bool = False) -> i
             "--yolo", "-t", "terminal", "--format", "text",
             "--max-turns", str(turns), "--run-budget", str(budget),
         ]
+    cmd = scoped_command(cmd)
     started = time.time()
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=budget + 120, env=env, cwd=str(Path.home()))
-        raw = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-        rc = proc.returncode
-    except subprocess.TimeoutExpired as exc:
-        raw = ((exc.stdout or "") + "\n" + (exc.stderr or "")) if isinstance(exc.stdout, str) else ""
-        rc = -1
-        raw += f"\nharness timed out after {budget + 120}s"
-    except OSError as exc:
-        raw = f"could not launch {backend}: {exc}"
-        rc = -1
-
-    try:
-        ensure_private_dir(log_file().parent)
-        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        with open(log_file(), "a", encoding="utf-8") as fh:
-            fh.write(f"\n=== harness {stamp} job={job} trigger={trigger} rc={rc} dur={int(time.time()-started)}s ===\n")
-            fh.write(redact_text(raw[-120000:]))
-        try:
-            os.chmod(log_file(), 0o600)
-        except OSError:
-            pass
-    except OSError:
-        pass
+    rc, raw = run_captured(cmd, budget + 120, env=env, cwd=str(Path.home()))
+    if rc == -1 and raw.startswith("could not launch: "):
+        raw = f"could not launch {backend}: {raw[len('could not launch: '):]}"
+    append_log(
+        f"\n=== harness {stamp} job={job} trigger={trigger} rc={rc} dur={int(time.time()-started)}s ===\n"
+        + raw[-120000:]
+    )
 
     session = ""
     m = re.search(r"session_id:\s*(\S+)", raw)
