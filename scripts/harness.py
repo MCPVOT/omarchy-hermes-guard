@@ -953,8 +953,10 @@ def cmd_run(job: str, trigger: str, query: str, print_prompt: bool = False) -> i
     m = re.search(r"session_id:\s*(\S+)", raw)
     if m:
         session = m.group(1).strip()
+    raw_statuses = spec.get("statuses")
+    allowed_statuses = tuple(str(x) for x in raw_statuses) if isinstance(raw_statuses, (tuple, list)) else ()
     try:
-        result = validate(job, extract_last_json(raw, tuple(spec["statuses"])))
+        result = validate(job, extract_last_json(raw, allowed_statuses))
     except ValueError as exc:
         result = {
             "status": "blocked",
