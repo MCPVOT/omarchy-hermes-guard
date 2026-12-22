@@ -536,7 +536,7 @@ def collect_tune(trigger: str, query: str) -> dict:
 
 # --------------------------------------------------------------------------- job prompts
 
-GUARD_PROMPT = """You are the AGENT HARNESS OVERSEER (OpenCode) for hermes-update-guard on this host.
+GUARD_PROMPT = """You are the OPENCODE OVERSEER for hermes-update-guard on this host.
 You are a real coding agent with terminal/file tools. Your job is to supervise a guarded Hermes
 Agent update and FIX failures safely, not merely report them.
 
@@ -552,7 +552,7 @@ HARD RULES (never break these):
 - When trigger is `start`, the guard just launched a NEW run. Poll guard-run.json until a run whose
   started_at is >= min_run_start_local appears (ignore any older finished run), then supervise it
   until finished_at is set. If no new run appears within 90 seconds, report blocked.
-  (min_run_start_local is local wall-clock time a few seconds before the harness started.)
+  (min_run_start_local is local wall-clock time a few seconds before this run started.)
 - Poll with short sleeps (15-20s) in terminal commands; do not exceed your run budget (~20 min max).
 
 SAFE FIXES you may perform yourself with the terminal tool:
@@ -676,7 +676,7 @@ Goal: answer the operator's QUESTION in the context `query` about this Omarchy/E
 Explore with read-only commands (`sensors`, `systemctl status`, `journalctl`, `df`, `hermes-update-guard`
 read-only subcommands, config files — never print secrets). Be concise and concrete: put the direct
 answer in the JSON `answer` field (<=800 chars), with supporting evidence in notes/actions.
-If the answer requires a change, explain the exact safe command or harness job to run, but DO NOT
+If the answer requires a change, explain the exact safe command or guard job to run, but DO NOT
 perform any modification, install, update, restart or delete.
 Status: "ok" (answered), "warn" (answered with a warning/issue found), "blocked" (cannot determine)."""
 
@@ -933,7 +933,7 @@ def cmd_run(job: str, trigger: str, query: str, print_prompt: bool = False) -> i
         rc = -1
         raw += f"\nharness timed out after {budget + 120}s"
     except OSError as exc:
-        raw = f"could not launch {backend} harness: {exc}"
+        raw = f"could not launch {backend}: {exc}"
         rc = -1
 
     try:
@@ -960,7 +960,7 @@ def cmd_run(job: str, trigger: str, query: str, print_prompt: bool = False) -> i
     except ValueError as exc:
         result = {
             "status": "blocked",
-            "headline": f"{job} harness answer unreadable",
+            "headline": f"{job} answer unreadable",
             "actions": [],
             "notes": [clean_text(str(exc), 160), clean_text(raw.strip().splitlines()[-1] if raw.strip() else "no output", 160)],
         }

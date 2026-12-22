@@ -51,13 +51,13 @@ A click (or `omarchy-shell mcpvot.guard toggle`) opens the card:
 - **START** — runs `hermes-update-guard update --detached`, plus the flags the TUNE row sets
 - **ASK** — re-reads the state through the overseer right now
 - **DASH** — opens/focuses the `hermes-update-guard dashboard` watch window (same viewer the guard opens on update; single instance)
-- **HARNESS** — runs the agent harness overseer (`scripts/harness.py`, **OpenCode CLI by default**; Hermes Agent via `OMARCHY_GUARD_HARNESS_BACKEND=hermes`) that supervises the run and can apply safe fixes itself
+- **OPENCODE** — runs OpenCode (`scripts/harness.py`; Hermes Agent remains behind `OMARCHY_GUARD_HARNESS_BACKEND=hermes`) to supervise the run and apply safe fixes itself
 - **blocker line** — the first blocker (red), the first warning (amber), or the last `verify` output
 - **OVERSEER · DEEPSEEK** — verdict (`clear` / `watch` / `stop` / `unknown`) with the age of the
   reading, a one-line headline, up to four notes, and — when the verdict is `stop` — up to three
   **choice buttons**
 - **TUNE** — `keep N`, `✓ full backup`, `✓ close desktop`
-- **HARNESS · OPENCODE** — status (`clear` / `watching` / `fixed` / `blocked`), age, headline, actions taken and notes from the agent harness overseer
+- **OPENCODE OVERSEER** — status (`clear` / `watching` / `fixed` / `blocked`), age, headline, actions taken and notes from OpenCode
 - **log tail** — the last four lines of `guard-update.log`, trimmed to fit
 
 ### Generic job framework
@@ -90,10 +90,10 @@ python3 scripts/harness.py run --job ask --query "why is disk usage growing?"
 python3 scripts/harness.py show --job health            # last JSON result
 ```
 
-### The agent harness (OpenCode by default)
+### OpenCode oversight
 
-The DeepSeek overseer only reads and offers buttons. The **agent harness** is a real coding-agent
-turn with tools and a bounded budget (`scripts/harness.py`; OpenCode CLI `opencode run --auto
+The DeepSeek overseer only reads and offers buttons. **OpenCode** is a real coding-agent turn
+with tools and a bounded budget (`scripts/harness.py`; OpenCode CLI `opencode run --auto
 --archived` by default, Hermes Agent with `OMARCHY_GUARD_HARNESS_BACKEND=hermes`):
 
 1. builds a compact brief from `hermes-update-guard overseer --json`, `guard-run.json`, the recent
@@ -103,7 +103,7 @@ turn with tools and a bounded budget (`scripts/harness.py`; OpenCode CLI `openco
 3. parses the final JSON verdict and writes `~/.local/state/omarchy-guard/harness.json`
    (also read by the dashboard window)
 
-It is **operator-triggered** (HARNESS button or `harness.py run`); it does not start automatically.
+It is **operator-triggered** (OPENCODE button or `harness.py run`); it does not start automatically.
 The DeepSeek overseer may offer a `harness` choice when a failure needs diagnosis and a safe repair.
 The prompt carries the guard's hard rules: never run raw `hermes update` / `--force`, never edit
 receipts/markers to fake a pass, never touch an active run, no gateway restarts mid-update. Safe
@@ -121,8 +121,8 @@ The widget never talks to a model itself. It runs [`scripts/overseer.py`](script
 4. validates the answer and writes one file the widget reads: `overseer.json`
 
 The read-only overseer runs on **start** (once the new run state actually exists), when the run
-**finishes**, after a choice action, and on **ASK**. The Hermes Agent harness runs only when the
-operator clicks **HARNESS** or picks a `harness` choice, and it never retries or blesses on its own.
+**finishes**, after a choice action, and on **ASK**. OpenCode runs only when the
+operator clicks **OPENCODE** or picks a `harness` choice, and it never retries or blesses on its own.
 
 ### What it may answer
 
@@ -147,7 +147,7 @@ operator clicks **HARNESS** or picks a `harness` choice, and it never retries or
 | `retry` | the same START command, only when the run is not live |
 | `quarantine` | `hermes-update-guard quarantine --receipts --apply`, then a fresh reading |
 | `verify` | `hermes-update-guard verify`, its last lines shown in the blocker line, then a fresh reading |
-| `harness` | starts the manual Hermes Agent harness (never auto-started, never auto-retries or blesses) |
+| `harness` | starts manual OpenCode oversight (never auto-started, never auto-retries or blesses) |
 | `open_log` | `xdg-open` on the update log |
 | `stop` | clears the buttons; nothing runs |
 

@@ -89,7 +89,7 @@ one button the operator can press. "action" must be exactly one of:
   retry       start the guarded update again (only when the blocker list is empty or cleared)
   quarantine  move stale .hermes-update* markers into backups/update-state-quarantine/ (safe)
   verify      run `hermes-update-guard verify` and show its verdict
-  harness     start the OpenCode agent harness overseer to supervise the run and apply safe fixes itself
+  harness     start OpenCode to supervise the run and apply safe fixes itself
   open_log    open the update log
   stop        do nothing; leave the state as it is
 Choose "harness" when the failure needs diagnosis and a safe repair rather than just a re-check.

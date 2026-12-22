@@ -780,10 +780,10 @@ BarWidget {
           horizontalPadding: 10
           verticalPadding: 8
           bordered: true
-          text: root.harnessBusy ? "\u2026" : "HARNESS"
+          text: root.harnessBusy ? "\u2026" : "OPENCODE"
           foreground: root.harnessBusy ? root.amber : root.ink
           accent: root.cyan
-          tooltipText: "Ask the OpenCode harness (default; scripts/harness.py) to supervise this run manually (no auto-retry or bless)"
+          tooltipText: "Ask OpenCode to supervise this run manually (no auto-retry or bless)"
           onClicked: root.kickHarness("manual")
         }
       }
@@ -841,7 +841,7 @@ BarWidget {
         width: parent.width
         textFormat: Text.PlainText
         text: root.overseerBusy
-          ? "The harness is reading the guard's measured state."
+          ? "The DeepSeek overseer is reading the guard's measured state."
           : (root.overseer && root.overseer.headline) ? String(root.overseer.headline)
           : "Press ASK to have the overseer read this state."
         color: root.overseerBusy ? root.faint : root.ink
@@ -893,7 +893,7 @@ BarWidget {
         }
       }
 
-      // --- hermes harness -----------------------------------------------------
+      // --- OpenCode -----------------------------------------------------------
       Rectangle {
         width: parent.width
         height: 1
@@ -909,7 +909,7 @@ BarWidget {
 
         Text {
           textFormat: Text.PlainText
-          text: "HARNESS \u00B7 " + String((root.harness && root.harness.agent) || "opencode").toUpperCase()
+          text: "OPENCODE OVERSEER"
           color: root.faint
           font.family: Style.font.family
           font.pixelSize: Style.font.bodySmall
@@ -932,8 +932,8 @@ BarWidget {
         visible: root.harnessBusy || root.harnessStatus !== ""
         textFormat: Text.PlainText
         text: root.harnessBusy
-          ? "The " + String((root.harness && root.harness.agent) || "opencode") + " harness is supervising and can run safe repairs."
-          : (root.harness && root.harness.headline) ? String(root.harness.headline) : "no harness reading yet"
+          ? "OpenCode is supervising and can run safe repairs."
+          : (root.harness && root.harness.headline) ? String(root.harness.headline) : "no OpenCode reading yet"
         color: root.harnessBusy ? root.faint : root.ink
         font.family: Style.font.family
         font.pixelSize: Style.font.body

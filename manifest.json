@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "mcpvot.guard",
   "name": "Hermes guard",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "author": "MCPVOT",
   "license": "MIT",
-  "description": "Start a guarded Hermes Agent update from the bar: a live stage rail, the guard's own blockers, and a DeepSeek overseer that reads the measured state, names what is wrong and offers the next move.",
+  "description": "Start a guarded Hermes Agent update from the bar: a live stage rail, the guard's own blockers, a DeepSeek overseer that reads the measured state, and OpenCode on-demand oversight.",
   "kinds": [
     "bar-widget"
   ],
@@ -48,9 +48,9 @@
       {
         "key": "harnessFile",
         "type": "path",
-        "label": "Hermes harness reading",
+        "label": "OpenCode reading",
         "defaultValue": "~/.local/state/omarchy-guard/harness.json",
-        "description": "Written by scripts/harness.py after the Hermes Agent harness supervises the run and applies safe fixes."
+        "description": "Written by scripts/harness.py after OpenCode supervises the run and applies safe fixes."
       },
       {
         "key": "tuningFile",
