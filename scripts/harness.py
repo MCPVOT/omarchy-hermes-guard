@@ -835,7 +835,7 @@ def build_prompt(job: str, trigger: str, query: str) -> str:
     )
 
 
-def extract_last_json(text: str) -> dict:
+def extract_last_json(text: str, statuses: tuple[str, ...] = ()) -> dict:
     decoder = json.JSONDecoder()
     best = None
     for m in re.finditer(r"\{", text):
@@ -843,8 +843,15 @@ def extract_last_json(text: str) -> dict:
             obj, _ = decoder.raw_decode(text, m.start())
         except ValueError:
             continue
-        if isinstance(obj, dict) and "status" in obj:
-            best = obj
+        if not isinstance(obj, dict) or "status" not in obj:
+            continue
+        status = str(obj.get("status") or "").strip().lower()
+        # Ignore the prompt's schema placeholder and tool-output JSON that is not a verdict.
+        if not status or "|" in status or status.startswith("<"):
+            continue
+        if statuses and status not in statuses:
+            continue
+        best = obj
     if best is None:
         raise ValueError("no JSON verdict object in the harness answer")
     return best
@@ -855,11 +862,11 @@ def validate(job: str, data: dict) -> dict:
     status = str(data.get("status", "")).strip().lower()
     if status not in spec["statuses"]:
         status = "blocked"
-    actions = [clean_text(a, 160) for a in (data.get("actions") or []) if clean_text(a, 160)][:12]
-    notes = [clean_text(n, 180) for n in (data.get("notes") or []) if clean_text(n, 180)][:8]
+    actions = [clean_text(a, 160) for a in (data.get("actions") or []) if clean_text(a or "", 160)][:12]
+    notes = [clean_text(n, 180) for n in (data.get("notes") or []) if clean_text(n or "", 180)][:8]
     out = {
         "status": status,
-        "headline": clean_text(data.get("headline"), 110) or "no headline",
+        "headline": clean_text(data.get("headline") or "", 110) or "no headline",
         "actions": actions,
         "notes": notes,
     }
@@ -947,7 +954,7 @@ def cmd_run(job: str, trigger: str, query: str, print_prompt: bool = False) -> i
     if m:
         session = m.group(1).strip()
     try:
-        result = validate(job, extract_last_json(raw))
+        result = validate(job, extract_last_json(raw, tuple(spec["statuses"])))
     except ValueError as exc:
         result = {
             "status": "blocked",
