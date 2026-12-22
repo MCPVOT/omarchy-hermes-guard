@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Hermes Agent harness bridge for omarchy-hermes-guard — generic jobs framework.
+"""OpenCode (default) / Hermes Agent harness bridge for omarchy-hermes-guard — generic jobs framework.
 
 The DeepSeek overseer (scripts/overseer.py) only READS state and offers allowlisted buttons.
-This bridge runs a real Hermes Agent turn headlessly with the terminal toolset and a bounded
-budget, for a NAMED JOB, and writes a validated JSON verdict the widget / dashboard / CLI read:
+This bridge runs a real coding-agent turn headlessly with terminal/file tools and a bounded
+budget, for a NAMED JOB, and writes a validated JSON verdict the widget / dashboard / CLI read.
+Default backend is OpenCode CLI (`opencode run`); Hermes Agent remains available with
+OMARCHY_GUARD_HARNESS_BACKEND=hermes.
 
   guard     supervise a guarded Hermes update and apply safe fixes (default; widget events)
   health    system doctor: failed units, fans/thermal, disk, plugins/QML, guard drift
@@ -32,9 +34,12 @@ Environment
   OMARCHY_GUARD_STATE_DIR      default ~/.local/state/omarchy-guard
   OMARCHY_GUARD_HERMES_HOME    default $HERMES_HOME or ~/.hermes
   OMARCHY_GUARD_BIN            default hermes-update-guard
-  OMARCHY_GUARD_HARNESS_BIN    default hermes (PATH, else ~/.local/bin/hermes)
+  OMARCHY_GUARD_HARNESS_BACKEND opencode (default) or hermes
+  OMARCHY_GUARD_HARNESS_BIN    Hermes binary override (backend=hermes)
+  OMARCHY_GUARD_OPENCODE_BIN   OpenCode binary override (default opencode on PATH, else /usr/sbin/opencode)
+  OMARCHY_GUARD_OPENCODE_MODEL model for OpenCode (default openrouter/deepseek/deepseek-v4.1-flash-1214#high)
   OMARCHY_GUARD_HARNESS_BUDGET seconds override
-  OMARCHY_GUARD_HARNESS_TURNS  max turns override
+  OMARCHY_GUARD_HARNESS_TURNS  max turns override (Hermes backend only)
 """
 
 from __future__ import annotations
@@ -185,6 +190,32 @@ def acquire_lock():
 
 def guard_bin() -> str:
     return os.environ.get("OMARCHY_GUARD_BIN") or "hermes-update-guard"
+
+
+DEFAULT_BACKEND = "opencode"
+DEFAULT_OPENCODE_MODEL = "openrouter/deepseek/deepseek-v4.1-flash-1214#high"
+
+
+def harness_backend() -> str:
+    raw = (os.environ.get("OMARCHY_GUARD_HARNESS_BACKEND") or DEFAULT_BACKEND).strip().lower()
+    return "hermes" if raw in ("hermes", "hermes-agent", "hermes_agent") else "opencode"
+
+
+def opencode_bin() -> str:
+    explicit = os.environ.get("OMARCHY_GUARD_OPENCODE_BIN")
+    if explicit:
+        return explicit
+    found = shutil.which("opencode")
+    if found:
+        return found
+    for candidate in (Path("/usr/sbin/opencode"), Path("/usr/bin/opencode"), Path.home() / ".local" / "bin" / "opencode"):
+        if candidate.exists():
+            return str(candidate)
+    return "opencode"
+
+
+def opencode_model() -> str:
+    return (os.environ.get("OMARCHY_GUARD_OPENCODE_MODEL") or DEFAULT_OPENCODE_MODEL).strip()
 
 
 def hermes_bin() -> str:
@@ -505,8 +536,8 @@ def collect_tune(trigger: str, query: str) -> dict:
 
 # --------------------------------------------------------------------------- job prompts
 
-GUARD_PROMPT = """You are the HERMES HARNESS OVERSEER for hermes-update-guard on this host.
-You are a real Hermes Agent with terminal/file tools. Your job is to supervise a guarded Hermes
+GUARD_PROMPT = """You are the AGENT HARNESS OVERSEER (OpenCode) for hermes-update-guard on this host.
+You are a real coding agent with terminal/file tools. Your job is to supervise a guarded Hermes
 Agent update and FIX failures safely, not merely report them.
 
 HARD RULES (never break these):
@@ -845,9 +876,10 @@ def cmd_run(job: str, trigger: str, query: str, print_prompt: bool = False) -> i
         print(f"unknown job '{job}'. Known: {', '.join(JOBS)}", file=sys.stderr)
         return 2
     spec = JOBS[job]
+    backend = harness_backend()
     if spec.get("needs_query") and not query.strip() and not print_prompt:
         doc = {
-            "at": int(time.time()), "trigger": trigger, "agent": "hermes", "job": job,
+            "at": int(time.time()), "trigger": trigger, "agent": backend, "job": job,
             "status": "blocked", "headline": "ask job needs --query TEXT", "actions": [], "notes": [],
             "state": "blocked", "duration_s": 0,
         }
@@ -864,18 +896,26 @@ def cmd_run(job: str, trigger: str, query: str, print_prompt: bool = False) -> i
         # A harness run is already supervising; never run two.
         return 0
 
-    base = {"at": int(time.time()), "trigger": trigger, "agent": "hermes", "job": job}
+    base = {"at": int(time.time()), "trigger": trigger, "agent": backend, "job": job}
     budget = int(os.environ.get("OMARCHY_GUARD_HARNESS_BUDGET") or spec["budget"])
     turns = int(os.environ.get("OMARCHY_GUARD_HARNESS_TURNS") or spec["turns"])
     prompt_path = state_dir() / f"harness-prompt-{job}.txt"
     write_atomic(prompt_path, prompt)
 
     env = {**os.environ, "HERMES_HOME": str(hermes_home())}
-    cmd = [
-        hermes_bin(), "chat", "--query-file", str(prompt_path), "--oneshot", "--quiet",
-        "--yolo", "-t", "terminal", "--format", "text",
-        "--max-turns", str(turns), "--run-budget", str(budget),
-    ]
+    if backend == "opencode":
+        cmd = [
+            opencode_bin(), "run", "--auto", "--archived",
+            "--model", opencode_model(),
+            "--title", f"hermes-guard {job} {trigger}",
+            prompt,
+        ]
+    else:
+        cmd = [
+            hermes_bin(), "chat", "--query-file", str(prompt_path), "--oneshot", "--quiet",
+            "--yolo", "-t", "terminal", "--format", "text",
+            "--max-turns", str(turns), "--run-budget", str(budget),
+        ]
     started = time.time()
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=budget + 120, env=env, cwd=str(Path.home()))
@@ -886,7 +926,7 @@ def cmd_run(job: str, trigger: str, query: str, print_prompt: bool = False) -> i
         rc = -1
         raw += f"\nharness timed out after {budget + 120}s"
     except OSError as exc:
-        raw = f"could not launch Hermes harness: {exc}"
+        raw = f"could not launch {backend} harness: {exc}"
         rc = -1
 
     try:

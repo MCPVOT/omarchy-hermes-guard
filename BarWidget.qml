@@ -783,7 +783,7 @@ BarWidget {
           text: root.harnessBusy ? "\u2026" : "HARNESS"
           foreground: root.harnessBusy ? root.amber : root.ink
           accent: root.cyan
-          tooltipText: "Ask the Hermes Agent harness to supervise this run manually (scripts/harness.py; no auto-retry or bless)"
+          tooltipText: "Ask the OpenCode harness (default; scripts/harness.py) to supervise this run manually (no auto-retry or bless)"
           onClicked: root.kickHarness("manual")
         }
       }
@@ -909,7 +909,7 @@ BarWidget {
 
         Text {
           textFormat: Text.PlainText
-          text: "HARNESS \u00B7 HERMES"
+          text: "HARNESS \u00B7 " + String((root.harness && root.harness.agent) || "opencode").toUpperCase()
           color: root.faint
           font.family: Style.font.family
           font.pixelSize: Style.font.bodySmall
@@ -932,7 +932,7 @@ BarWidget {
         visible: root.harnessBusy || root.harnessStatus !== ""
         textFormat: Text.PlainText
         text: root.harnessBusy
-          ? "The Hermes harness is supervising and can run safe repairs."
+          ? "The " + String((root.harness && root.harness.agent) || "opencode") + " harness is supervising and can run safe repairs."
           : (root.harness && root.harness.headline) ? String(root.harness.headline) : "no harness reading yet"
         color: root.harnessBusy ? root.faint : root.ink
         font.family: Style.font.family

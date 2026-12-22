@@ -51,18 +51,19 @@ A click (or `omarchy-shell mcpvot.guard toggle`) opens the card:
 - **START** — runs `hermes-update-guard update --detached`, plus the flags the TUNE row sets
 - **ASK** — re-reads the state through the overseer right now
 - **DASH** — opens/focuses the `hermes-update-guard dashboard` watch window (same viewer the guard opens on update; single instance)
-- **HARNESS** — runs the Hermes Agent harness overseer (`scripts/harness.py`) that supervises the run and can apply safe fixes itself
+- **HARNESS** — runs the agent harness overseer (`scripts/harness.py`, **OpenCode CLI by default**; Hermes Agent via `OMARCHY_GUARD_HARNESS_BACKEND=hermes`) that supervises the run and can apply safe fixes itself
 - **blocker line** — the first blocker (red), the first warning (amber), or the last `verify` output
 - **OVERSEER · DEEPSEEK** — verdict (`clear` / `watch` / `stop` / `unknown`) with the age of the
   reading, a one-line headline, up to four notes, and — when the verdict is `stop` — up to three
   **choice buttons**
 - **TUNE** — `keep N`, `✓ full backup`, `✓ close desktop`
-- **HARNESS · HERMES** — status (`clear` / `watching` / `fixed` / `blocked`), age, headline, actions taken and notes from the Hermes harness overseer
+- **HARNESS · OPENCODE** — status (`clear` / `watching` / `fixed` / `blocked`), age, headline, actions taken and notes from the agent harness overseer
 - **log tail** — the last four lines of `guard-update.log`, trimmed to fit
 
 ### Generic job framework
 
-`scripts/harness.py run --job <name>` runs a job-specific Hermes Agent turn with its own prompt,
+`scripts/harness.py run --job <name>` runs a job-specific agent turn (OpenCode CLI by default;
+`OMARCHY_GUARD_HARNESS_BACKEND=hermes` selects Hermes Agent) with its own prompt,
 policy, statuses, turn/budget limits, context collector, lock (`harness.lock`) and log
 (`harness.log`). `guard` (default) writes `harness.json`; other jobs write `harness-<job>.json`.
 `guard` remains the widget/dashboard contract; all jobs are read-only unless their prompt says
@@ -89,24 +90,25 @@ python3 scripts/harness.py run --job ask --query "why is disk usage growing?"
 python3 scripts/harness.py show --job health            # last JSON result
 ```
 
-### The Hermes harness
+### The agent harness (OpenCode by default)
 
-The DeepSeek overseer only reads and offers buttons. The **Hermes harness** is a real Hermes Agent
-turn with tools and a bounded budget (`scripts/harness.py`):
+The DeepSeek overseer only reads and offers buttons. The **agent harness** is a real coding-agent
+turn with tools and a bounded budget (`scripts/harness.py`; OpenCode CLI `opencode run --auto
+--archived` by default, Hermes Agent with `OMARCHY_GUARD_HARNESS_BACKEND=hermes`):
 
 1. builds a compact brief from `hermes-update-guard overseer --json`, `guard-run.json`, the recent
    log tail and the tuning file
-2. runs `hermes chat --query-file … --oneshot --quiet --yolo --max-turns N --run-budget S`
+2. runs OpenCode (`opencode run --auto --archived --model openrouter/deepseek/deepseek-v4.1-flash-1214#high --title … <prompt>`)
+   or, for the Hermes backend, `hermes chat --query-file … --oneshot --quiet --yolo --max-turns N --run-budget S`
 3. parses the final JSON verdict and writes `~/.local/state/omarchy-guard/harness.json`
    (also read by the dashboard window)
 
-It starts automatically when **START** launches a guarded update (and when an externally started
-run finishes with a failure); **HARNESS** runs it on demand, and the DeepSeek overseer may offer a
-`harness` choice when a failure needs diagnosis and a safe repair. The prompt carries the guard's
-hard rules: never run raw `hermes update` / `--force`, never edit receipts/markers to fake a pass,
-never touch an active run, no gateway restarts mid-update. Safe fixes it may run: `quarantine --apply`,
-`verify`, `export → diff → bless → verify` for clearly intentional provider drift, low-risk local
-repairs, and at most one guarded retry after a fix. Every command it runs is listed in `actions`.
+It is **operator-triggered** (HARNESS button or `harness.py run`); it does not start automatically.
+The DeepSeek overseer may offer a `harness` choice when a failure needs diagnosis and a safe repair.
+The prompt carries the guard's hard rules: never run raw `hermes update` / `--force`, never edit
+receipts/markers to fake a pass, never touch an active run, no gateway restarts mid-update. Safe
+fixes it may run: `quarantine --apply`, `verify`, low-risk local repairs, and at most one guarded
+retry after a fix. Every command it runs is listed in `actions`.
 
 ## The overseer
 
