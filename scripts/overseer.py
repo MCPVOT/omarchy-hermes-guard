@@ -75,6 +75,7 @@ Rules the guard lives by, which your answer must respect:
   other blocker or failed stage remains, the current verdict is verified — answer "clear" and note that the
   original verify failure was fixed and re-verified (the guard has already updated exit_code and the stages)
 - a receipt outcome other than "success", or a non-empty user_action, is a failure even when the version looks right
+- "success BUT failed: build" means Hermes exited 0 while its web UI, TUI or desktop build failed. If the newest verify passed after that (run.exit_code 0 or reverify.passed), the guard measured the products and they have since been rebuilt: say so in one note, it is not a problem. Otherwise the verdict is "stop" and the first choice is "retry": a guarded update finishes the owed build
 - if the run is still going (a stage is active and finished_at is empty, and the guard pid is alive or the run is fresh), your verdict is
   "watch" and choices is empty
 - if last_run is null and no run state is present, the guard is idle and ready: verdict "clear", no choices
@@ -141,6 +142,13 @@ def pid_alive(pid) -> bool:
         return False
     if number <= 1:
         return False
+    try:
+        # A pid read back from a file can belong to anything after a reboot.
+        cmdline = Path(f"/proc/{number}/cmdline").read_bytes()
+        return b"hermes-update-guard" in cmdline
+    except OSError:
+        if sys.platform.startswith("linux"):
+            return False
     try:
         os.kill(number, 0)
         return True
@@ -220,7 +228,10 @@ def save_tuning(tuning: dict) -> dict:
 
 SECRET_PATTERNS = (
     (re.compile(r"sk-or-[A-Za-z0-9_-]{8,}"), "[REDACTED]"),
+    (re.compile(r"sk-[A-Za-z0-9_-]{16,}"), "[REDACTED]"),
     (re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]{12,}"), "[REDACTED]"),
+    (re.compile(r"(?i)(authorization\s*[:=]\s*)(?:bearer\s+)?[^\s\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"((?:[A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD))\s*=\s*)[^\s\"']{6,}"), r"\1[REDACTED]"),
     (re.compile(r"(?i)((?:api[_-]?key|token|password|secret)\s*[=:]\s*)[^\s\"']{6,}"), r"\1[REDACTED]"),
 )
 

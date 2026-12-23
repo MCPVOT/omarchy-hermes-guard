@@ -166,58 +166,71 @@ def thermal_block() -> float | None:
     return None
 
 
-def scoped_command(cmd: list[str]) -> list[str]:
-    """Run the agent inside a CPU-quota scope on Linux so a tool loop cannot cook the host."""
+def wait_until_cool(budget_s: int = 180) -> float | None:
+    """Give a busy host time to cool. Returns the blocking temperature, or None when clear.
+
+    A single sample is noise on this package: it idles between 50 and 78 C, so one hot
+    read refused runs the host could take. Three clear reads in a row mean cool.
+    """
+    clear, deadline = 0, time.monotonic() + budget_s
+    while True:
+        hot = thermal_block()
+        clear = clear + 1 if hot is None else 0
+        if clear >= 3 or (clear and read_tctl_c() is None):
+            return None
+        if hot is not None and time.monotonic() >= deadline:
+            return hot
+        time.sleep(2)
+
+
+def scoped_command(cmd: list[str], unit: str = "") -> list[str]:
+    """Run the agent inside a CPU-quota scope on Linux so a tool loop cannot cook the host.
+
+    75% with a 10 ms period was measured at 80 C peak on the EVO-X2; the earlier 200% at
+    systemd's default 100 ms period reached 88 C, over the host's 85 C limit.
+    """
     if os.environ.get("OMARCHY_GUARD_NO_CPU_SCOPE") == "1" or not sys.platform.startswith("linux"):
         return cmd
     systemd_run = shutil.which("systemd-run")
     if not systemd_run:
         return cmd
-    quota = (os.environ.get("OMARCHY_GUARD_CPU_QUOTA") or "200%").strip()
-    return [systemd_run, "--user", "--scope", "-q", "--collect", "-p", f"CPUQuota={quota}", "--", *cmd]
+    quota = (os.environ.get("OMARCHY_GUARD_CPU_QUOTA") or "75%").strip()
+    name = [f"--unit={unit}"] if unit else []
+    return [systemd_run, "--user", "--scope", "-q", "--collect", *name,
+            "-p", f"CPUQuota={quota}", "-p", "CPUQuotaPeriodSec=10ms", "--", *cmd]
 
 
-def run_captured(cmd: list[str], timeout: int, env=None, cwd=None) -> tuple[int, str]:
-    """Run with an output timeout; kill the whole process group on expiry.
+def run_captured(cmd: list[str], timeout: int, env: dict | None = None, cwd: str | None = None,
+                 unit: str = "") -> tuple[int, str]:
+    """Run with a timeout; on expiry kill everything the command started.
 
-    A plain subprocess.run(timeout=...) kills only the direct child and can leave the
-    OpenCode CLI's descendants behind. start_new_session + killpg closes that gap.
+    subprocess.run(timeout=...) kills only the direct child. killpg reaches its process
+    group, and killing the named scope reaches descendants that made their own session.
     """
     try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=env,
-            cwd=cwd,
-            start_new_session=(os.name == "posix"),
+        proc: subprocess.Popen[str] = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=env, cwd=cwd, start_new_session=True,
         )
     except OSError as exc:
         return -1, f"could not launch: {exc}"
+    note = ""
     try:
         out, err = proc.communicate(timeout=timeout)
-        return proc.returncode or 0, (out or "") + ("\n" + (err or "") if err else "")
+        rc = proc.returncode
     except subprocess.TimeoutExpired:
-        if os.name == "posix":
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-        else:
-            try:
-                proc.kill()
-            except OSError:
-                pass
+        rc, note = -1, f"\nharness timed out after {timeout}s"
+        if unit:
+            run_cmd(["systemctl", "--user", "kill", "-s", "KILL", f"{unit}.scope"], timeout=10)
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
         try:
             out, err = proc.communicate(timeout=10)
-        except Exception:
+        except subprocess.TimeoutExpired:
             out, err = "", ""
-        raw = (out or "") + ("\n" + (err or "") if err else "")
-        return -1, raw + f"\nharness timed out after {timeout}s"
+    return rc, out + (f"\n{err}" if err else "") + note
 
 
 def append_log(text: str) -> None:
@@ -401,7 +414,20 @@ def run_state() -> dict:
         "warnings": [clean_text(w, 160) for w in (raw.get("warnings") or [])][:8],
         "stages": stages,
         "reverify": raw.get("reverify") if isinstance(raw.get("reverify"), dict) else None,
+        "first_verdict": raw.get("first_verdict") if isinstance(raw.get("first_verdict"), dict) else None,
+        "thermal_peak_c": raw.get("thermal_peak_c"),
     }
+
+
+def guard_status() -> dict:
+    """The guard's phase and what the updater's own receipt admits it did not finish."""
+    try:
+        proc = subprocess.run([guard_bin(), "status", "--json"], capture_output=True, text=True,
+                              timeout=20, env=guard_env())
+        doc = json.loads(proc.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        return {"error": clean_text(exc, 160)}
+    return {"phase": doc.get("phase"), "updater": doc.get("updater"), "thermal": doc.get("thermal")}
 
 
 def log_tail() -> str:
@@ -457,6 +483,7 @@ def collect_guard(trigger: str, query: str) -> dict:
         "tuning": read_json(tuning_file()) or {},
         "guard_brief": guard_brief(),
         "run": run_state(),
+        "status": guard_status(),
         "log_tail": log_tail(),
     }
     if trigger == "start":
@@ -486,7 +513,7 @@ def collect_health(trigger: str, query: str) -> dict:
             recent.append(json.loads(ln))
         except ValueError:
             continue
-    tctl = read_int(Path("/sys/class/hwmon/hwmon4/temp1_input")) // 1000 or None
+    tctl = read_tctl_c()  # by sensor name: hwmon numbering changes between boots
     return {
         "failed_user_units": [ln.split()[0] for ln in out_u.splitlines() if ln.strip()],
         "failed_system_units": [ln.split()[0] for ln in out_s.splitlines() if ln.strip()],
@@ -498,13 +525,6 @@ def collect_health(trigger: str, query: str) -> dict:
         "tctl_c": tctl,
         "thermal_timer": run_cmd(["systemctl", "--user", "is-active", "evox2-thermal-guard.timer"])[1],
     }
-
-
-def read_int(path: Path):
-    try:
-        return int(path.read_text().strip())
-    except (OSError, ValueError):
-        return 0
 
 
 def collect_logs(trigger: str, query: str) -> dict:
@@ -674,6 +694,9 @@ HARD RULES (never break these):
 - A finished run is verified only when exit_code == 0, blockers is empty, no stage is failed, and a
   fresh `hermes-update-guard verify` exits 0 (a successful standalone verify records reverify in
   guard-run.json).
+- `outcome=success` does NOT mean the builds succeeded: Hermes exits 0 with a failed build. When
+  status.updater.build_failed is true or the outcome says "BUT failed", the run is verified only if a
+  fresh verify prints `builds ok`. Otherwise report blocked and name the stale product.
 - When trigger is `start`, the guard just launched a NEW run. Poll guard-run.json until a run whose
   started_at is >= min_run_start_local appears (ignore any older finished run), then supervise it
   until finished_at is set. If no new run appears within 90 seconds, report blocked.
@@ -686,8 +709,10 @@ SAFE FIXES you may perform yourself with the terminal tool:
 3. Provider drift: inspect `hermes-update-guard diff --baseline golden` and `diff --baseline last-known`
    and the profile configs read-only. NEVER run `bless`, NEVER run `export` to rewrite the baseline, and
    NEVER start another guarded update; report the drift and the exact commands the operator should run.
-4. Low-risk local issues clearly caused by the update (a failed local unit with a missing path, an
-   owed local build, a stale duplicate launcher): repair only if it cannot affect user data,
+4. An OWED BUILD is finished by the operator with `hermes-update-guard update`, never by you: report
+   blocked with that command. Never run a build yourself.
+   Low-risk local issues clearly caused by the update (a failed local unit with a missing path, a
+   stale duplicate launcher): repair only if it cannot affect user data,
    credentials, auth/network or product state; record every command and result. Do not uninstall
    packages, edit SSH/auth/network, delete user data, or restart the gateway.
 5. There is no automatic retry. If a new attempt is needed, report blocked with the exact operator
@@ -1032,8 +1057,7 @@ def cmd_run(job: str, trigger: str, query: str, print_prompt: bool = False) -> i
     budget = int(os.environ.get("OMARCHY_GUARD_HARNESS_BUDGET") or spec["budget"])
     turns = int(os.environ.get("OMARCHY_GUARD_HARNESS_TURNS") or spec["turns"])
     stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-    tctl = read_tctl_c()
-    blocked_tctl = thermal_block()
+    blocked_tctl = wait_until_cool()
     if blocked_tctl is not None:
         doc = {
             **base,
@@ -1073,9 +1097,11 @@ def cmd_run(job: str, trigger: str, query: str, print_prompt: bool = False) -> i
             "--yolo", "-t", "terminal", "--format", "text",
             "--max-turns", str(turns), "--run-budget", str(budget),
         ]
-    cmd = scoped_command(cmd)
+    unit = f"omarchy-guard-{job}-{os.getpid()}"
+    cmd = scoped_command(cmd, unit)
     started = time.time()
-    rc, raw = run_captured(cmd, budget + 120, env=env, cwd=str(Path.home()))
+    rc, raw = run_captured(cmd, budget + 120, env=env, cwd=str(Path.home()),
+                           unit=unit if cmd[0].endswith("systemd-run") else "")
     if rc == -1 and raw.startswith("could not launch: "):
         raw = f"could not launch {backend}: {raw[len('could not launch: '):]}"
     append_log(

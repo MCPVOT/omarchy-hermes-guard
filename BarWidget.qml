@@ -71,7 +71,11 @@ BarWidget {
 
   // Snapshot from `hermes-update-guard status --json` (schema_version 1). Older
   // guard binaries fall back to the file-derived state without breaking the panel.
+  // A reading is shown only while it is fresh. The status poll stops when the card
+  // closes, and an hours-old 77 C used to be reported (and gated on) as current.
+  readonly property bool statusFresh: root.statusAt > 0 && (root.nowSec - root.statusAt) < 15
   readonly property real tctlC: {
+    if (!root.statusFresh) return -1
     var t = root.statusDoc && root.statusDoc.thermal ? root.statusDoc.thermal.tctl_c : null
     return (typeof t === "number" && isFinite(t)) ? t : -1
   }
@@ -194,6 +198,12 @@ BarWidget {
     if (s < 60) return "just now"
     if (s < 5400) return Math.round(s / 60) + " min ago"
     return Math.round(s / 3600) + " h ago"
+  }
+
+  // The verdict the run itself reached, kept by guard 0.9.0+ after a later re-verify.
+  readonly property bool firstVerdictFailed: {
+    var fv = (root.runDoc || {}).first_verdict
+    return !!fv && fv.exit_code !== 0
   }
 
   readonly property string logLabel: {
@@ -409,6 +419,15 @@ BarWidget {
         root.readLog()
       }
     }
+    // A refused start (another run holds the lock) explains itself on stderr only.
+    stderr: StdioCollector {
+      id: startErr
+      waitForEnd: true
+      onStreamFinished: {
+        var err = String(startErr.text || "").trim()
+        if (err !== "") root.verifyLine = err.split("\n").pop().slice(0, 240)
+      }
+    }
   }
 
   Process {
@@ -527,21 +546,6 @@ BarWidget {
     statusProcess.running = true
   }
 
-  function thermalGate() {
-    if (Quickshell.env("OMARCHY_GUARD_IGNORE_THERMAL") === "1") return false
-    if (root.tctlC >= 70) {
-      root.verifyLine = "thermal guard: Tctl " + root.tctlC.toFixed(1) + "\u00B0C \u2265 70\u00B0C \u2014 wait for cooldown"
-      return true
-    }
-    return false
-  }
-
-  function scopedCommand(base) {
-    if (Quickshell.env("OMARCHY_GUARD_NO_CPU_SCOPE") === "1") return base
-    var quota = Quickshell.env("OMARCHY_GUARD_CPU_QUOTA") || "200%"
-    return ["systemd-run", "--user", "--scope", "-q", "--collect", "-p", "CPUQuota=" + quota, "--"].concat(base)
-  }
-
   function kickOverseer(trigger) {
     if (overseerProcess.running) return
     overseerProcess.command = ["python3", root.bridge, "review", "--trigger", trigger]
@@ -550,7 +554,6 @@ BarWidget {
 
   function kickHarness(trigger) {
     if (harnessProcess.running) return
-    if (root.thermalGate()) return
     harnessProcess.command = ["python3", root.harnessBridge, "run", "--trigger", trigger]
     harnessProcess.running = true
   }
@@ -561,9 +564,13 @@ BarWidget {
     dashboardProcess.running = true
   }
 
+  // The guard owns temperature and CPU: it waits for the host to cool, then runs in its
+  // own capped scope. Gating here too meant deciding from a reading the card took earlier.
+  // Returns what happened, so the hotkey cannot report "started" for a refused start.
   function startUpdate() {
-    if (root.starting || root.phase === "running" || startProcess.running || root.actionBusy) return
-    if (root.thermalGate()) return
+    if (root.starting || startProcess.running) return "starting"
+    if (root.phase === "running" && !root.stalled) return "running"
+    if (root.actionBusy) return "busy"
     var cmd = [root.guardBin, "update", "--detached"]
     var tune = root.tuning || {}
     if (tune.close_desktop !== false) cmd.push("--close-desktop")
@@ -571,11 +578,12 @@ BarWidget {
     if (Number(tune.keep) > 0) cmd.push("--keep", String(tune.keep))
     root.starting = true
     root.startingSec = Date.now() / 1000
-    startProcess.command = root.scopedCommand(cmd)
+    startProcess.command = cmd
     startProcess.running = true
     root.startedOnce = true
     root.verifyLine = ""
     root.openDashboard()
+    return "started"
   }
 
   // The model answers with an action id; the command is ours.
@@ -680,7 +688,7 @@ BarWidget {
       return "started:" + j
     }
     // A hotkey can start the same guarded update the START button does.
-    function launch(): string { root.startUpdate(); return root.phase === "running" ? "running" : "started" }
+    function launch(): string { return root.startUpdate() }
     function dashboard(): string { root.openDashboard(); return "opened" }
     function state(): string {
       root.nowSec = Date.now() / 1000
@@ -706,7 +714,9 @@ BarWidget {
         harnessAge: root.harnessAge,
         reverify: (root.runDoc || {}).reverify || null,
         reverifyText: root.reverifyText,
-        exit_code: (root.runDoc || {}).exit_code
+        exit_code: (root.runDoc || {}).exit_code,
+        firstVerdictFailed: root.firstVerdictFailed,
+        updater: (root.statusDoc || {}).updater || null
       })
     }
   }
@@ -835,7 +845,7 @@ BarWidget {
         width: parent.width
         visible: root.reverifyText !== ""
         textFormat: Text.PlainText
-        text: "\u2713 " + root.reverifyText + " after the original verify failure"
+        text: "\u2713 " + root.reverifyText + (root.firstVerdictFailed ? " after the original verify failure" : "")
         color: root.green
         font.family: Style.font.family
         font.pixelSize: Style.font.bodySmall
@@ -855,9 +865,9 @@ BarWidget {
           bordered: true
           text: root.starting ? "STARTING \u2026"
             : (root.phase === "running" && !root.stalled) ? "RUNNING \u2026"
-            : root.stalled ? "INTERRUPTED \u2014 SEE LOG"
+            : root.stalled ? "INTERRUPTED \u2014 START AGAIN"
             : "\u25B6  START GUARDED UPDATE"
-          foreground: (root.phase === "running" || root.stalled || root.starting) ? root.faint : root.cyan
+          foreground: ((root.phase === "running" && !root.stalled) || root.starting) ? root.faint : root.cyan
           accent: root.cyan
           tooltipText: "hermes-update-guard update --detached"
             + (((root.tuning || {}).close_desktop !== false) ? " --close-desktop" : "")
@@ -909,7 +919,7 @@ BarWidget {
           || (root.runDoc && (root.runDoc.warnings || []).length > 0) || root.stalled
         textFormat: Text.PlainText
         text: root.stalled
-          ? "Stage \u201C" + (root.activeIndex >= 0 ? root.stageList[root.activeIndex].name : "?") + "\u201D has not changed and the guard pid is not alive. Do not retry before looking at the log."
+          ? "Stage \u201C" + (root.activeIndex >= 0 ? root.stageList[root.activeIndex].name : "?") + "\u201D has not changed and the guard pid is not alive. Read the log, then START finishes the work it still owes."
           : root.verifyLine !== "" ? root.verifyLine
           : (root.blockerList.length > 0 ? "\u2716 " + root.blockerList[0]
              : "\u26A0 " + ((root.runDoc.warnings || [])[0] || ""))

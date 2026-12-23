@@ -111,9 +111,12 @@ fixes it may run: `quarantine --apply`, `verify`, low-risk local repairs, and at
 retry after a fix. Every command it runs is listed in `actions`.
 
 **Safety around the agent run:** the brief is passed as a 0600 attached file, not in argv;
-`harness.log` is redacted and rotates at 2 MB; timeouts kill the whole process group; and the
-agent runs under `systemd-run --user --scope -p CPUQuota=200%` on Linux. Before launching, both
-the widget and `harness.py` read Tctl from hwmon and refuse to start at **≥ 70 °C** (warn ≥ 55 °C).
+`harness.log` is redacted and rotates at 2 MB; a timeout kills the named scope and the process
+group; and the agent runs under `systemd-run --user --scope --unit=omarchy-guard-<job>-<pid>
+-p CPUQuota=75% -p CPUQuotaPeriodSec=10ms` on Linux. Before launching, `harness.py` waits for the
+package to read **≤ 70 °C three times in a row** (up to 3 min, then refuses with the reading); the
+10 ms period matters, because at systemd's 100 ms default the same 75% reached 88 °C on the
+EVO-X2. The Tctl sensor is found by name (`k10temp`, `Tctl`), not by hwmon number.
 Overrides: `OMARCHY_GUARD_IGNORE_THERMAL=1`, `OMARCHY_GUARD_THERMAL_BLOCK_C=<C>`,
 `OMARCHY_GUARD_CPU_QUOTA=<systemd quota>`, `OMARCHY_GUARD_NO_CPU_SCOPE=1`.
 
@@ -127,14 +130,24 @@ hermes-update-guard status --json   # schema_version 1
 
 It returns `phase`, the last `run` (with `guard_pid_alive`, and `guard_pid_verified` from
 `/proc/<pid>/cmdline`, never a recycled PID; a finished run is always `alive=false`), `baseline`
-age, the proven `backup` target (device, fstype, mount, free bytes, or a refusal reason), and
-`thermal.tctl_c`. The widget polls it while open or while a run is live (5 s) and uses it for:
+age, the proven `backup` target (device, fstype, mount, free bytes, or a refusal reason),
+`thermal.tctl_c`, `updater` (the newest receipt's failed stages and owed steps, because
+`outcome: success` is written even when every build failed), and — inside `run` — `first_verdict`
+(what the run itself concluded, kept after a later re-verify passes) and `thermal_peak_c`.
+`phase` is `running | interrupted | verified | failed | unknown`; `interrupted` is an unfinished
+run whose guard process is gone.
 
-- **PID truth** — whether a run is actually alive or interrupted
-- **Tctl badge** in the header (green < 55 °C, amber 55–70 °C, red ≥ 70 °C)
-- **pre-launch thermal gate** — START and OPENCODE refuse above 70 °C unless overridden
-- **CPU-quota wrapper** — START runs `hermes-update-guard update --detached` inside
-  `systemd-run --user --scope -p CPUQuota=200%` (plus `--close-desktop` / tuning flags)
+The widget polls it while open or while a run is live (5 s) and uses it for:
+
+- **PID truth** — whether a run is actually alive, interrupted, or stalled
+- **Tctl badge** in the header (green < 55 °C, amber 55–70 °C, red ≥ 70 °C), shown only while
+  the reading is under 15 s old: a stale reading is never reported as the current temperature
+- **START** — sends `hermes-update-guard update --detached` **unwrapped**. The guard (0.9.0+)
+  owns temperature and CPU: it waits for ≤ 65 °C (`HERMES_GUARD_START_C`), re-execs itself into
+  its own `hermes-update-guard-<label>-<pid>.scope` (so a gateway restart cannot kill it), runs
+  at `CPUQuota=75%` with a 10 ms period, and cuts the quota to 20% when the package reaches
+  `HERMES_GUARD_HOT_C` (78 °C). A refused start (another run holds the lock) prints its reason
+  and the widget shows it in the blocker line.
 
 ## The overseer
 

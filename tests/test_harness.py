@@ -81,6 +81,33 @@ class ThermalAndScopeTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"OMARCHY_GUARD_THERMAL_BLOCK_C": "nonsense"}):
             self.assertEqual(harness.thermal_limit_c(), 70.0)
 
+    def test_one_cool_dip_is_not_cool_and_a_hot_host_is_refused(self):
+        with mock.patch.object(harness.time, "sleep"), mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OMARCHY_GUARD_IGNORE_THERMAL", None)
+            reads = iter([80.0, 60.0, 80.0, 60.0, 60.0, 60.0])
+            with mock.patch.object(harness, "read_tctl_c", side_effect=lambda: next(reads)):
+                self.assertIsNone(harness.wait_until_cool(60))
+            with mock.patch.object(harness, "read_tctl_c", return_value=88.0):
+                self.assertEqual(harness.wait_until_cool(0), 88.0)
+
+    def test_scope_uses_the_measured_quota_and_short_period(self):
+        with mock.patch.dict(os.environ, {}, clear=False), \
+                mock.patch.object(harness.shutil, "which", return_value="/usr/bin/systemd-run"):
+            for key in ("OMARCHY_GUARD_NO_CPU_SCOPE", "OMARCHY_GUARD_CPU_QUOTA"):
+                os.environ.pop(key, None)
+            cmd = harness.scoped_command(["opencode"], "u1")
+        self.assertIn("CPUQuota=75%", cmd)
+        self.assertIn("CPUQuotaPeriodSec=10ms", cmd)
+        self.assertIn("--unit=u1", cmd)
+
+    def test_timeout_kills_the_whole_tree(self):
+        marker = f"987{os.getpid()}"
+        rc, out = harness.run_captured(["sh", "-c", f"echo hi; sleep {marker} & sleep {marker}"], 1)
+        self.assertEqual(rc, -1)
+        self.assertIn("timed out after 1s", out)
+        left = harness.run_cmd(["pgrep", "-f", f"^sleep {marker}"])[1]
+        self.assertEqual(left, "")
+
     def test_scoped_command_can_be_disabled(self):
         base = ["opencode", "run"]
         with mock.patch.dict(os.environ, {"OMARCHY_GUARD_NO_CPU_SCOPE": "1"}):
