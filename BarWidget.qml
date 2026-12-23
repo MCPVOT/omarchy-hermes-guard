@@ -164,27 +164,45 @@ BarWidget {
     return String(o.verdict || "")
   }
 
-  readonly property color overseerColor: root.overseerVerdict === "clear" ? root.green
+  // When the measured verdict last changed: the run finishing, or a later re-verify.
+  readonly property real measuredSec: {
+    var doc = root.runDoc || {}
+    var a = Date.parse(doc.finished_at || "") / 1000
+    var b = Date.parse((doc.reverify || {}).at || "") / 1000
+    return Math.max(isNaN(a) ? 0 : a, isNaN(b) ? 0 : b)
+  }
+  // A model reading older than the measurement is history. Shown as current, it put a red
+  // "stop: verify still failing" and its buttons under a green "verified" for eleven hours.
+  function superseded(reading) {
+    var at = Number((reading || {}).at)
+    return at > 0 && root.measuredSec > at + 5
+  }
+  readonly property bool overseerOld: root.superseded(root.overseer)
+  readonly property bool harnessOld: root.superseded(root.harness)
+
+  readonly property color overseerColor: root.overseerOld ? root.dim
+    : root.overseerVerdict === "clear" ? root.green
     : root.overseerVerdict === "stop" ? root.red
     : root.overseerVerdict === "watch" ? root.amber
     : root.dim
 
-  readonly property var notes: (root.overseer && root.overseer.notes) ? root.overseer.notes : []
+  readonly property var notes: (!root.overseerOld && root.overseer && root.overseer.notes) ? root.overseer.notes : []
   readonly property var choices: (root.overseer && root.overseer.choices) ? root.overseer.choices : []
 
   // A reading is about the state at the moment it was taken. Show its age, and never offer its
   // buttons while a run is live: they were written for a state that has already moved.
-  readonly property bool choicesStale: root.phase === "running"
+  readonly property bool choicesStale: root.phase === "running" || root.overseerOld
   readonly property string overseerAge: root.ageOf(root.overseer && root.overseer.at, root.nowSec)
 
   readonly property string harnessStatus: String((root.harness || {}).status || "")
-  readonly property color harnessColor: root.harnessStatus === "clear" || root.harnessStatus === "fixed" || root.harnessStatus === "verified" || root.harnessStatus === "ok" ? root.green
+  readonly property color harnessColor: root.harnessOld ? root.dim
+    : root.harnessStatus === "clear" || root.harnessStatus === "fixed" || root.harnessStatus === "verified" || root.harnessStatus === "ok" ? root.green
     : root.harnessStatus === "blocked" || root.harnessStatus === "failed" || root.harnessStatus === "error" ? root.red
     : root.harnessStatus === "watching" ? root.amber
     : root.dim
   readonly property string harnessAge: root.ageOf(root.harness && root.harness.at, root.nowSec)
-  readonly property var harnessNotes: (root.harness && root.harness.notes) ? root.harness.notes : []
-  readonly property var harnessActions: (root.harness && root.harness.actions) ? root.harness.actions : []
+  readonly property var harnessNotes: (!root.harnessOld && root.harness && root.harness.notes) ? root.harness.notes : []
+  readonly property var harnessActions: (!root.harnessOld && root.harness && root.harness.actions) ? root.harness.actions : []
 
   // The `now` argument is deliberately a binding dependency: QML does not re-evaluate
   // a binding just because the clock moved. Callers pass root.nowSec, which the 1 s
@@ -694,6 +712,9 @@ BarWidget {
       root.nowSec = Date.now() / 1000
       return JSON.stringify({
         phase: root.phase,
+        opened: root.opened,
+        overseerSuperseded: root.overseerOld,
+        harnessSuperseded: root.harnessOld,
         starting: root.starting,
         stalled: root.stalled,
         guardPid: root.guardPid,
@@ -954,7 +975,7 @@ BarWidget {
           textFormat: Text.PlainText
           text: root.overseerBusy ? "reading\u2026"
             : root.overseerVerdict === "" ? "no reading yet"
-            : root.overseerVerdict + (root.overseerAge !== "" ? " \u00B7 " + root.overseerAge : "")
+            : (root.overseerOld ? "superseded" : root.overseerVerdict) + (root.overseerAge !== "" ? " \u00B7 " + root.overseerAge : "")
           color: root.overseerBusy ? root.cyan : root.overseerColor
           font.family: Style.font.family
           font.pixelSize: Style.font.bodySmall
@@ -967,9 +988,10 @@ BarWidget {
         textFormat: Text.PlainText
         text: root.overseerBusy
           ? "The DeepSeek overseer is reading the guard's measured state."
+          : root.overseerOld ? "The guard has verified again since this reading. Press ASK for a new one."
           : (root.overseer && root.overseer.headline) ? String(root.overseer.headline)
           : "Press ASK to have the overseer read this state."
-        color: root.overseerBusy ? root.faint : root.ink
+        color: (root.overseerBusy || root.overseerOld) ? root.faint : root.ink
         font.family: Style.font.family
         font.pixelSize: Style.font.body
         wrapMode: Text.WordWrap
@@ -1044,7 +1066,7 @@ BarWidget {
         Text {
           textFormat: Text.PlainText
           text: root.harnessBusy ? "supervising\u2026"
-            : root.harnessStatus + (root.harnessAge !== "" ? " \u00B7 " + root.harnessAge : "")
+            : (root.harnessOld ? "superseded" : root.harnessStatus) + (root.harnessAge !== "" ? " \u00B7 " + root.harnessAge : "")
           color: root.harnessBusy ? root.cyan : root.harnessColor
           font.family: Style.font.family
           font.pixelSize: Style.font.bodySmall
@@ -1058,8 +1080,9 @@ BarWidget {
         textFormat: Text.PlainText
         text: root.harnessBusy
           ? "OpenCode is supervising and can run safe repairs."
+          : root.harnessOld ? "The guard has verified again since this reading. Press OPENCODE for a new one."
           : (root.harness && root.harness.headline) ? String(root.harness.headline) : "no OpenCode reading yet"
-        color: root.harnessBusy ? root.faint : root.ink
+        color: (root.harnessBusy || root.harnessOld) ? root.faint : root.ink
         font.family: Style.font.family
         font.pixelSize: Style.font.body
         wrapMode: Text.WordWrap

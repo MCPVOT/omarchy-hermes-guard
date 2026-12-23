@@ -114,9 +114,9 @@ retry after a fix. Every command it runs is listed in `actions`.
 `harness.log` is redacted and rotates at 2 MB; a timeout kills the named scope and the process
 group; and the agent runs under `systemd-run --user --scope --unit=omarchy-guard-<job>-<pid>
 -p CPUQuota=75% -p CPUQuotaPeriodSec=10ms` on Linux. Before launching, `harness.py` waits for the
-package to read **≤ 70 °C three times in a row** (up to 3 min, then refuses with the reading); the
-10 ms period matters, because at systemd's 100 ms default the same 75% reached 88 °C on the
-EVO-X2. The Tctl sensor is found by name (`k10temp`, `Tctl`), not by hwmon number.
+package to read **under 70 °C three times in a row** (up to 3 min, then refuses with the reading).
+The quota was chosen by measurement on the EVO-X2: the previous 200% at systemd's default 100 ms
+period peaked at 88 °C, 75% with a 10 ms period at 80 °C. The Tctl sensor is found by name (`k10temp`, `Tctl`), not by hwmon number.
 Overrides: `OMARCHY_GUARD_IGNORE_THERMAL=1`, `OMARCHY_GUARD_THERMAL_BLOCK_C=<C>`,
 `OMARCHY_GUARD_CPU_QUOTA=<systemd quota>`, `OMARCHY_GUARD_NO_CPU_SCOPE=1`.
 
