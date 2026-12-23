@@ -40,6 +40,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -52,7 +53,11 @@ ACTIONS = ("retry", "quarantine", "verify", "open_log", "harness", "stop")
 KEEP_CHOICES = (0, 1, 2, 3, 5, 10)
 MAX_BODY = 24_000          # bytes of state we are willing to send
 MAX_LOG_LINES = 24
+LOCAL_LOG_LINES = 8        # small local models are easily distracted by stale log lines
 TIMEOUT_S = 45
+LOCAL_TIMEOUT_S = 70
+MAX_TOKENS = 900
+LOCAL_MAX_TOKENS = 512
 
 DEFAULT_TUNING = {"keep": 0, "no_secrets": False, "close_desktop": True}
 
@@ -63,15 +68,15 @@ measured state below and answer with ONE JSON object.
 Rules the guard lives by, which your answer must respect:
 - the guard is the only process allowed to run `hermes update`; never propose running it directly
 - never propose --force, never propose editing a receipt, a marker or a generated file to make a check pass
-- a stage on "active" whose run has stopped updating is INTERRUPTED: say so and offer no retry until a human looks
-- judge staleness ONLY from the `*_age_s` fields (seconds ago, computed on this host): a stage is fresh when its
-  started_age_s / the run's updated_age_s is small (well under 5 minutes) and INTERRUPTED only when updated_age_s
-  is large. Never subtract a run timestamp from now_utc: run timestamps are LOCAL wall-clock without an offset
+- an active stage is RUNNING while `run.guard_pid_alive` is true, even if `updated_age_s` is many minutes: the guard writes guard-run.json only at stage transitions, and update or verify can each take several minutes. Do not call a live-pid stage INTERRUPTED. Only call it INTERRUPTED when guard_pid_alive is false and updated_age_s is large (or the pid is absent and the age is large); then offer no retry until a human looks
+- judge freshness from the `*_age_s` fields (seconds ago, computed on this host); never subtract a run timestamp from now_utc because run timestamps are LOCAL wall-clock without an offset
+- trust `guard_brief.reverify` / `run.reverify` and the run fields for CURRENT status and drift counts; `log_tail` may contain lines from older runs — never repeat a stale count from log_tail when it disagrees with the current run/reverify state
 - `run.reverify` is a standalone `verify` re-run against this finished run: when reverify.passed is true and no
   other blocker or failed stage remains, the current verdict is verified — answer "clear" and note that the
   original verify failure was fixed and re-verified (the guard has already updated exit_code and the stages)
 - a receipt outcome other than "success", or a non-empty user_action, is a failure even when the version looks right
-- if the run is still going (a stage is active and finished_at is empty and the run is fresh), your verdict is
+- "success BUT failed: build" means Hermes exited 0 while its web UI, TUI or desktop build failed. If the newest verify passed after that (run.exit_code 0 or reverify.passed), the guard measured the products and they have since been rebuilt: say so in one note, it is not a problem. Otherwise the verdict is "stop" and the first choice is "retry": a guarded update finishes the owed build
+- if the run is still going (a stage is active and finished_at is empty, and the guard pid is alive or the run is fresh), your verdict is
   "watch" and choices is empty
 - if last_run is null and no run state is present, the guard is idle and ready: verdict "clear", no choices
 
@@ -85,7 +90,7 @@ one button the operator can press. "action" must be exactly one of:
   retry       start the guarded update again (only when the blocker list is empty or cleared)
   quarantine  move stale .hermes-update* markers into backups/update-state-quarantine/ (safe)
   verify      run `hermes-update-guard verify` and show its verdict
-  harness     start the Hermes Agent harness overseer to supervise the run and apply safe fixes itself
+  harness     start OpenCode to supervise the run and apply safe fixes itself
   open_log    open the update log
   stop        do nothing; leave the state as it is
 Choose "harness" when the failure needs diagnosis and a safe repair rather than just a re-check.
@@ -106,12 +111,53 @@ Answer with this JSON shape and nothing else:
 
 
 def state_dir() -> Path:
-    return Path(os.environ.get("OMARCHY_GUARD_STATE_DIR") or (Path.home() / ".local/state/omarchy-guard"))
+    explicit = os.environ.get("OMARCHY_GUARD_STATE_DIR")
+    if explicit:
+        return Path(explicit).expanduser()
+    xdg = os.environ.get("XDG_STATE_HOME")
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "state")
+    return base / "omarchy-guard"
+
+
+def _looks_like_home(path: Path) -> bool:
+    """Mirror hermes-update-guard env.rs: a root home has hermes-agent/ or profiles/."""
+    return path.is_dir() and ((path / "hermes-agent").is_dir() or (path / "profiles").is_dir())
 
 
 def hermes_home() -> Path:
-    raw = os.environ.get("OMARCHY_GUARD_HERMES_HOME") or os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")
-    return Path(raw).expanduser()
+    for key in ("OMARCHY_GUARD_HERMES_HOME", "HERMES_HOME"):
+        raw = os.environ.get(key)
+        if not raw:
+            continue
+        path = Path(raw).expanduser()
+        if _looks_like_home(path):
+            return path
+    return Path.home() / ".hermes"
+
+
+def pid_alive(pid) -> bool:
+    try:
+        number = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if number <= 1:
+        return False
+    try:
+        # A pid read back from a file can belong to anything after a reboot.
+        cmdline = Path(f"/proc/{number}/cmdline").read_bytes()
+        return b"hermes-update-guard" in cmdline
+    except OSError:
+        if sys.platform.startswith("linux"):
+            return False
+    try:
+        os.kill(number, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 def reviewer_file() -> Path:
@@ -126,10 +172,22 @@ def run_file() -> Path:
     return hermes_home() / "backups" / "guard-run.json"
 
 
+def ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
 def write_json(path: Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(path.parent)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
     os.replace(tmp, path)
 
 
@@ -168,10 +226,28 @@ def save_tuning(tuning: dict) -> dict:
 # ----------------------------------------------------------------------------- inputs
 
 
+SECRET_PATTERNS = (
+    (re.compile(r"sk-or-[A-Za-z0-9_-]{8,}"), "[REDACTED]"),
+    (re.compile(r"sk-[A-Za-z0-9_-]{16,}"), "[REDACTED]"),
+    (re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]{12,}"), "[REDACTED]"),
+    (re.compile(r"(?i)(authorization\s*[:=]\s*)(?:bearer\s+)?[^\s\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"((?:[A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD))\s*=\s*)[^\s\"']{6,}"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)((?:api[_-]?key|token|password|secret)\s*[=:]\s*)[^\s\"']{6,}"), r"\1[REDACTED]"),
+)
+
+
+def redact_text(value) -> str:
+    text = str(value)
+    for pattern, replacement in SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
 def clean_text(value, limit: int) -> str:
     if value is None:
         return ""
-    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", str(value))
+    text = redact_text(value)
+    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text[:limit]
 
@@ -179,8 +255,9 @@ def clean_text(value, limit: int) -> str:
 def guard_brief() -> dict:
     """`hermes-update-guard overseer --json` — the guard's own measured brief."""
     binary = os.environ.get("OMARCHY_GUARD_BIN") or "hermes-update-guard"
+    env = {**os.environ, "HERMES_HOME": str(hermes_home())}
     try:
-        proc = subprocess.run([binary, "overseer", "--json"], capture_output=True, text=True, timeout=60)
+        proc = subprocess.run([binary, "overseer", "--json"], capture_output=True, text=True, timeout=60, env=env)
     except subprocess.TimeoutExpired:
         return {"error": "the guard brief timed out after 60s (a probe was slow or waiting on a lock)"}
     except OSError as exc:
@@ -240,6 +317,7 @@ def run_state() -> dict:
         "finished_age_s": stamp_age_s(raw.get("finished_at")),
         "exit_code": raw.get("exit_code"),
         "guard_pid": raw.get("guard_pid"),
+        "guard_pid_alive": pid_alive(raw.get("guard_pid")),
         "stages": stages,
         "blockers": [clean_text(b, 140) for b in (raw.get("blockers") or [])][:8],
         "warnings": [clean_text(w, 140) for w in (raw.get("warnings") or [])][:8],
@@ -253,16 +331,43 @@ def run_state() -> dict:
     }
 
 
+def endpoint_is_local(endpoint: str) -> bool:
+    """True when the endpoint points at this machine (loopback only)."""
+    try:
+        host = (urllib.parse.urlsplit(endpoint).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def model_timeout() -> int:
+    raw = (os.environ.get("OMARCHY_GUARD_TIMEOUT_S") or "").strip()
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    endpoint = os.environ.get("OMARCHY_GUARD_ENDPOINT") or DEFAULT_ENDPOINT
+    return LOCAL_TIMEOUT_S if endpoint_is_local(endpoint) else TIMEOUT_S
+
+
+def model_max_tokens() -> int:
+    raw = (os.environ.get("OMARCHY_GUARD_MAX_TOKENS") or "").strip()
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    endpoint = os.environ.get("OMARCHY_GUARD_ENDPOINT") or DEFAULT_ENDPOINT
+    return LOCAL_MAX_TOKENS if endpoint_is_local(endpoint) else MAX_TOKENS
+
+
 def log_tail(log_path: str | None) -> str:
     candidates = []
     if log_path:
         candidates.append(Path(str(log_path)))
     candidates.append(hermes_home() / "backups" / "guard-update.log")
+    endpoint = os.environ.get("OMARCHY_GUARD_ENDPOINT") or DEFAULT_ENDPOINT
+    limit = LOCAL_LOG_LINES if endpoint_is_local(endpoint) else MAX_LOG_LINES
     for path in candidates:
         try:
             if path.is_file():
                 lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-                return "\n".join(clean_text(line, 200) for line in lines[-MAX_LOG_LINES:])
+                return "\n".join(clean_text(line, 200) for line in lines[-limit:])
         except OSError:
             continue
     return ""
@@ -291,7 +396,14 @@ def build_context(trigger: str) -> dict:
 # ----------------------------------------------------------------------------- model
 
 
-def api_key() -> str:
+def api_key(endpoint: str = DEFAULT_ENDPOINT) -> str:
+    explicit = (os.environ.get("OMARCHY_GUARD_API_KEY") or "").strip()
+    if explicit:
+        return explicit
+    if endpoint_is_local(endpoint):
+        # Local OpenAI-compatible lanes (llama-server) need any non-empty bearer or none.
+        # Never send the cloud OpenRouter key to a loopback endpoint.
+        return (os.environ.get("OMARCHY_GUARD_LOCAL_KEY") or "local").strip() or "local"
     env = (os.environ.get("OPENROUTER_API_KEY") or "").strip()
     if env:
         return env
@@ -312,14 +424,14 @@ def api_key() -> str:
 
 
 def call_model(messages: list[dict], model: str, endpoint: str, key: str) -> str:
-    body = {"model": model, "messages": messages, "temperature": 0.2, "max_tokens": 900}
+    body = {"model": model, "messages": messages, "temperature": 0.2, "max_tokens": model_max_tokens()}
     headers = {"Content-Type": "application/json", "HTTP-Referer": "https://github.com/MCPVOT/omarchy-hermes-guard",
                "X-Title": PLUGIN}
     if key:
         headers["Authorization"] = f"Bearer {key}"
     payload = json.dumps(body).encode("utf-8")
     request = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
-    with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:
+    with urllib.request.urlopen(request, timeout=model_timeout()) as response:
         raw = response.read(200_000).decode("utf-8", "replace")
     data = json.loads(raw)
     choices = data.get("choices") or []
@@ -383,8 +495,8 @@ def validate(data: dict) -> dict:
             "why": clean_text(choice.get("why"), 100),
         })
     if verdict != "stop":
-        # The guard's own rule: a run in progress is watched, not decided.
-        if verdict == "watch" and not notes:
+        # Only stop (or watch with an actionable note) may offer buttons; clear is empty.
+        if verdict == "clear" or (verdict == "watch" and not notes):
             choices = []
     tuning = {}
     raw_tuning = data.get("tuning") if isinstance(data.get("tuning"), dict) else {}
@@ -416,7 +528,7 @@ def acquire_review_lock():
     except ImportError:
         return True
     try:
-        state_dir().mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(state_dir())
         handle = open(state_dir() / "overseer.lock", "a+")
     except OSError:
         return None
@@ -434,15 +546,27 @@ def acquire_review_lock():
     return handle
 
 
+def bounded_context_json(context: dict) -> str:
+    """Keep the prompt context valid JSON; drop bulky fields before ever slicing JSON."""
+    text = json.dumps(context, ensure_ascii=False)
+    if len(text.encode("utf-8")) <= MAX_BODY:
+        return text
+    context.pop("log_tail", None)
+    context["context_truncated"] = True
+    text = json.dumps(context, ensure_ascii=False)
+    if len(text.encode("utf-8")) <= MAX_BODY:
+        return text
+    context["guard_brief"] = {"truncated": True}
+    context["run"] = {"truncated": True}
+    return json.dumps(context, ensure_ascii=False)
+
+
 def cmd_review(trigger: str, print_prompt: bool = False) -> int:
     model = os.environ.get("OMARCHY_GUARD_MODEL") or DEFAULT_MODEL
     endpoint = os.environ.get("OMARCHY_GUARD_ENDPOINT") or DEFAULT_ENDPOINT
     if print_prompt:
         context = build_context(trigger)
-        context_json = json.dumps(context, ensure_ascii=False)
-        if len(context_json) > MAX_BODY:
-            context.pop("log_tail", None)
-            context_json = json.dumps(context, ensure_ascii=False)[:MAX_BODY]
+        context_json = bounded_context_json(context)
         print(json.dumps({"model": model, "endpoint": endpoint, "messages": [
             {"role": "system", "content": SYSTEM},
             {"role": "user", "content": context_json},
@@ -455,13 +579,10 @@ def cmd_review(trigger: str, print_prompt: bool = False) -> int:
         return 0
 
     context = build_context(trigger)
-    context_json = json.dumps(context, ensure_ascii=False)
-    if len(context_json) > MAX_BODY:
-        context.pop("log_tail", None)
-        context_json = json.dumps(context, ensure_ascii=False)[:MAX_BODY]
+    context_json = bounded_context_json(context)
 
     base = {"at": int(time.time()), "trigger": trigger, "model": model, "state": "ok"}
-    key = api_key()
+    key = api_key(endpoint)
     if not key and endpoint == DEFAULT_ENDPOINT:
         write_json(reviewer_file(), {**base, "verdict": "unknown", "headline": "no model key",
                                      "error": "OPENROUTER_API_KEY not found", "notes": [], "choices": [], "tuning": {}})

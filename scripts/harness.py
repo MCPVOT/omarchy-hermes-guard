@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Hermes Agent harness bridge for omarchy-hermes-guard — generic jobs framework.
+"""OpenCode (default) / Hermes Agent harness bridge for omarchy-hermes-guard — generic jobs framework.
 
 The DeepSeek overseer (scripts/overseer.py) only READS state and offers allowlisted buttons.
-This bridge runs a real Hermes Agent turn headlessly with the terminal toolset and a bounded
-budget, for a NAMED JOB, and writes a validated JSON verdict the widget / dashboard / CLI read:
+This bridge runs a real coding-agent turn headlessly with terminal/file tools and a bounded
+budget, for a NAMED JOB, and writes a validated JSON verdict the widget / dashboard / CLI read.
+Default backend is OpenCode CLI (`opencode run`); Hermes Agent remains available with
+OMARCHY_GUARD_HARNESS_BACKEND=hermes.
 
   guard     supervise a guarded Hermes update and apply safe fixes (default; widget events)
   health    system doctor: failed units, fans/thermal, disk, plugins/QML, guard drift
@@ -32,9 +34,12 @@ Environment
   OMARCHY_GUARD_STATE_DIR      default ~/.local/state/omarchy-guard
   OMARCHY_GUARD_HERMES_HOME    default $HERMES_HOME or ~/.hermes
   OMARCHY_GUARD_BIN            default hermes-update-guard
-  OMARCHY_GUARD_HARNESS_BIN    default hermes (PATH, else ~/.local/bin/hermes)
+  OMARCHY_GUARD_HARNESS_BACKEND opencode (default) or hermes
+  OMARCHY_GUARD_HARNESS_BIN    Hermes binary override (backend=hermes)
+  OMARCHY_GUARD_OPENCODE_BIN   OpenCode binary override (default opencode on PATH, else /usr/sbin/opencode)
+  OMARCHY_GUARD_OPENCODE_MODEL model for OpenCode (default openrouter/deepseek/deepseek-v4.1-flash-1214#high)
   OMARCHY_GUARD_HARNESS_BUDGET seconds override
-  OMARCHY_GUARD_HARNESS_TURNS  max turns override
+  OMARCHY_GUARD_HARNESS_TURNS  max turns override (Hermes backend only)
 """
 
 from __future__ import annotations
@@ -44,6 +49,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -56,12 +62,28 @@ DEFAULT_STATUSES = ("ok", "warn", "fixed", "blocked")
 
 
 def state_dir() -> Path:
-    return Path(os.environ.get("OMARCHY_GUARD_STATE_DIR") or (Path.home() / ".local/state/omarchy-guard"))
+    explicit = os.environ.get("OMARCHY_GUARD_STATE_DIR")
+    if explicit:
+        return Path(explicit).expanduser()
+    xdg = os.environ.get("XDG_STATE_HOME")
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "state")
+    return base / "omarchy-guard"
+
+
+def _looks_like_home(path: Path) -> bool:
+    """Mirror hermes-update-guard env.rs: a root home has hermes-agent/ or profiles/."""
+    return path.is_dir() and ((path / "hermes-agent").is_dir() or (path / "profiles").is_dir())
 
 
 def hermes_home() -> Path:
-    raw = os.environ.get("OMARCHY_GUARD_HERMES_HOME") or os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")
-    return Path(raw).expanduser()
+    for key in ("OMARCHY_GUARD_HERMES_HOME", "HERMES_HOME"):
+        raw = os.environ.get(key)
+        if not raw:
+            continue
+        path = Path(raw).expanduser()
+        if _looks_like_home(path):
+            return path
+    return Path.home() / ".hermes"
 
 
 def harness_file(job: str = "guard") -> Path:
@@ -80,16 +102,180 @@ def tuning_file() -> Path:
     return state_dir() / "tuning.json"
 
 
+SECRET_PATTERNS = (
+    (re.compile(r"sk-or-[A-Za-z0-9_-]{8,}"), "[REDACTED]"),
+    (re.compile(r"sk-[A-Za-z0-9_-]{16,}"), "[REDACTED]"),
+    (re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]{12,}"), "[REDACTED]"),
+    (re.compile(r"(?i)(authorization\s*[:=]\s*)(?:bearer\s+)?[^\s\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)((?:api[_-]?key|token|password|secret)\s*[=:]\s*)[^\s\"']{6,}"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)((?:[A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD))\s*=\s*)[^\s\"']{6,}"), r"\1[REDACTED]"),
+)
+
+
+def redact_text(value) -> str:
+    text = str(value)
+    for pattern, replacement in SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def read_tctl_c() -> float | None:
+    """Read Linux hwmon Tctl (°C), preferring a label named Tctl; None if unavailable."""
+    base = Path("/sys/class/hwmon")
+    if not base.is_dir():
+        return None
+    fallback = None
+    for entry in sorted(base.glob("hwmon*")):
+        try:
+            name = (entry / "name").read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if name not in ("k10temp", "zenpower", "k8temp"):
+            continue
+        for idx in range(1, 13):
+            try:
+                raw = (entry / f"temp{idx}_input").read_text(encoding="utf-8").strip()
+                celsius = int(raw) / 1000.0
+            except (OSError, ValueError):
+                continue
+            try:
+                label = (entry / f"temp{idx}_label").read_text(encoding="utf-8").strip()
+            except OSError:
+                label = ""
+            if label.lower() == "tctl":
+                return celsius
+            if idx == 1 and name == "k10temp" and fallback is None:
+                fallback = celsius
+    return fallback
+
+
+def thermal_limit_c() -> float:
+    try:
+        return float(os.environ.get("OMARCHY_GUARD_THERMAL_BLOCK_C") or 70.0)
+    except ValueError:
+        return 70.0
+
+
+def thermal_block() -> float | None:
+    """Return the current Tctl if it is at/above the block limit, else None."""
+    if os.environ.get("OMARCHY_GUARD_IGNORE_THERMAL") == "1":
+        return None
+    tctl = read_tctl_c()
+    if tctl is not None and tctl >= thermal_limit_c():
+        return tctl
+    return None
+
+
+def wait_until_cool(budget_s: int = 180) -> float | None:
+    """Give a busy host time to cool. Returns the blocking temperature, or None when clear.
+
+    A single sample is noise on this package: it idles between 50 and 78 C, so one hot
+    read refused runs the host could take. Three clear reads in a row mean cool.
+    """
+    clear, deadline = 0, time.monotonic() + budget_s
+    while True:
+        hot = thermal_block()
+        clear = clear + 1 if hot is None else 0
+        if clear >= 3 or (clear and read_tctl_c() is None):
+            return None
+        if hot is not None and time.monotonic() >= deadline:
+            return hot
+        time.sleep(2)
+
+
+def scoped_command(cmd: list[str], unit: str = "") -> list[str]:
+    """Run the agent inside a CPU-quota scope on Linux so a tool loop cannot cook the host.
+
+    75% with a 10 ms period was measured at 80 C peak on the EVO-X2; the earlier 200% at
+    systemd's default 100 ms period reached 88 C, over the host's 85 C limit.
+    """
+    if os.environ.get("OMARCHY_GUARD_NO_CPU_SCOPE") == "1" or not sys.platform.startswith("linux"):
+        return cmd
+    systemd_run = shutil.which("systemd-run")
+    if not systemd_run:
+        return cmd
+    quota = (os.environ.get("OMARCHY_GUARD_CPU_QUOTA") or "75%").strip()
+    name = [f"--unit={unit}"] if unit else []
+    return [systemd_run, "--user", "--scope", "-q", "--collect", *name,
+            "-p", f"CPUQuota={quota}", "-p", "CPUQuotaPeriodSec=10ms", "--", *cmd]
+
+
+def run_captured(cmd: list[str], timeout: int, env: dict | None = None, cwd: str | None = None,
+                 unit: str = "") -> tuple[int, str]:
+    """Run with a timeout; on expiry kill everything the command started.
+
+    subprocess.run(timeout=...) kills only the direct child. killpg reaches its process
+    group, and killing the named scope reaches descendants that made their own session.
+    """
+    try:
+        proc: subprocess.Popen[str] = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=env, cwd=cwd, start_new_session=True,
+        )
+    except OSError as exc:
+        return -1, f"could not launch: {exc}"
+    note = ""
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        rc = proc.returncode
+    except subprocess.TimeoutExpired:
+        rc, note = -1, f"\nharness timed out after {timeout}s"
+        if unit:
+            run_cmd(["systemctl", "--user", "kill", "-s", "KILL", f"{unit}.scope"], timeout=10)
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        try:
+            out, err = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            out, err = "", ""
+    return rc, out + (f"\n{err}" if err else "") + note
+
+
+def append_log(text: str) -> None:
+    """Append a redacted log entry, rotating past 2 MB and keeping the file 0600."""
+    try:
+        ensure_private_dir(log_file().parent)
+        lf = log_file()
+        if lf.exists() and lf.stat().st_size > 2_000_000:
+            try:
+                os.replace(lf, lf.with_name(lf.name + ".1"))
+            except OSError:
+                pass
+        with open(lf, "a", encoding="utf-8") as fh:
+            fh.write(redact_text(text))
+        try:
+            os.chmod(lf, 0o600)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
 def clean_text(value, limit=240) -> str:
-    text = re.sub(r"[\x00-\x08\x0b\x1f\x7f]", " ", str(value))
+    text = redact_text(value)
+    text = re.sub(r"[\x00-\x08\x0b\x1f\x7f]", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text[:limit]
 
 
+def ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
 def write_atomic(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(path.parent)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(text, encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
     os.replace(tmp, path)
 
 
@@ -122,7 +308,7 @@ def acquire_lock():
     except ImportError:
         return True
     try:
-        state_dir().mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(state_dir())
         handle = open(state_dir() / "harness.lock", "a+")
     except OSError:
         return None
@@ -142,6 +328,32 @@ def acquire_lock():
 
 def guard_bin() -> str:
     return os.environ.get("OMARCHY_GUARD_BIN") or "hermes-update-guard"
+
+
+DEFAULT_BACKEND = "opencode"
+DEFAULT_OPENCODE_MODEL = "openrouter/deepseek/deepseek-v4.1-flash-1214#high"
+
+
+def harness_backend() -> str:
+    raw = (os.environ.get("OMARCHY_GUARD_HARNESS_BACKEND") or DEFAULT_BACKEND).strip().lower()
+    return "hermes" if raw in ("hermes", "hermes-agent", "hermes_agent") else "opencode"
+
+
+def opencode_bin() -> str:
+    explicit = os.environ.get("OMARCHY_GUARD_OPENCODE_BIN")
+    if explicit:
+        return explicit
+    found = shutil.which("opencode")
+    if found:
+        return found
+    for candidate in (Path("/usr/sbin/opencode"), Path("/usr/bin/opencode"), Path.home() / ".local" / "bin" / "opencode"):
+        if candidate.exists():
+            return str(candidate)
+    return "opencode"
+
+
+def opencode_model() -> str:
+    return (os.environ.get("OMARCHY_GUARD_OPENCODE_MODEL") or DEFAULT_OPENCODE_MODEL).strip()
 
 
 def hermes_bin() -> str:
@@ -202,7 +414,20 @@ def run_state() -> dict:
         "warnings": [clean_text(w, 160) for w in (raw.get("warnings") or [])][:8],
         "stages": stages,
         "reverify": raw.get("reverify") if isinstance(raw.get("reverify"), dict) else None,
+        "first_verdict": raw.get("first_verdict") if isinstance(raw.get("first_verdict"), dict) else None,
+        "thermal_peak_c": raw.get("thermal_peak_c"),
     }
+
+
+def guard_status() -> dict:
+    """The guard's phase and what the updater's own receipt admits it did not finish."""
+    try:
+        proc = subprocess.run([guard_bin(), "status", "--json"], capture_output=True, text=True,
+                              timeout=20, env=guard_env())
+        doc = json.loads(proc.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        return {"error": clean_text(exc, 160)}
+    return {"phase": doc.get("phase"), "updater": doc.get("updater"), "thermal": doc.get("thermal")}
 
 
 def log_tail() -> str:
@@ -234,10 +459,11 @@ COMMON_RULES = """HARD SAFETY RULES (never break):
 - Respect POLICY below. A read-only job must not modify files, settings, services, packages or DBs —
   only inspect and report. A safe-fix job may run only the whitelisted safe actions its prompt names.
 - Never print secrets (API keys, tokens, passwords, private keys, .env/auth.json contents). Never run
-  raw `hermes update` (only `hermes-update-guard update ...`) and never pass `--force`. Never edit
-  guard-run.json, update receipts, markers or logs to make a check pass. Never remove packages, change
-  SSH/auth/firewall/network settings, delete user data, or restart hermes-gateway unless explicitly
-  allowed below.
+  raw `hermes update` (only `hermes-update-guard update ...`) and never pass `--force`. Never run
+  `hermes-update-guard bless`, never run `export` to rewrite a baseline, and never start another guarded
+  update yourself. Never edit guard-run.json, update receipts, markers or logs to make a check pass.
+  Never remove packages, change SSH/auth/firewall/network settings, delete user data, or restart
+  hermes-gateway unless explicitly allowed below.
 - Every claim must come from a command you actually ran and its output. Use short timeouts and bounded
   output (e.g. `timeout 20 ... | tail -40`); never run interactive commands; never write files outside
   ~/.local/state.
@@ -257,6 +483,7 @@ def collect_guard(trigger: str, query: str) -> dict:
         "tuning": read_json(tuning_file()) or {},
         "guard_brief": guard_brief(),
         "run": run_state(),
+        "status": guard_status(),
         "log_tail": log_tail(),
     }
     if trigger == "start":
@@ -286,7 +513,7 @@ def collect_health(trigger: str, query: str) -> dict:
             recent.append(json.loads(ln))
         except ValueError:
             continue
-    tctl = read_int(Path("/sys/class/hwmon/hwmon4/temp1_input")) // 1000 or None
+    tctl = read_tctl_c()  # by sensor name: hwmon numbering changes between boots
     return {
         "failed_user_units": [ln.split()[0] for ln in out_u.splitlines() if ln.strip()],
         "failed_system_units": [ln.split()[0] for ln in out_s.splitlines() if ln.strip()],
@@ -298,13 +525,6 @@ def collect_health(trigger: str, query: str) -> dict:
         "tctl_c": tctl,
         "thermal_timer": run_cmd(["systemctl", "--user", "is-active", "evox2-thermal-guard.timer"])[1],
     }
-
-
-def read_int(path: Path):
-    try:
-        return int(path.read_text().strip())
-    except (OSError, ValueError):
-        return 0
 
 
 def collect_logs(trigger: str, query: str) -> dict:
@@ -461,8 +681,8 @@ def collect_tune(trigger: str, query: str) -> dict:
 
 # --------------------------------------------------------------------------- job prompts
 
-GUARD_PROMPT = """You are the HERMES HARNESS OVERSEER for hermes-update-guard on this host.
-You are a real Hermes Agent with terminal/file tools. Your job is to supervise a guarded Hermes
+GUARD_PROMPT = """You are the OPENCODE OVERSEER for hermes-update-guard on this host.
+You are a real coding agent with terminal/file tools. Your job is to supervise a guarded Hermes
 Agent update and FIX failures safely, not merely report them.
 
 HARD RULES (never break these):
@@ -474,25 +694,29 @@ HARD RULES (never break these):
 - A finished run is verified only when exit_code == 0, blockers is empty, no stage is failed, and a
   fresh `hermes-update-guard verify` exits 0 (a successful standalone verify records reverify in
   guard-run.json).
+- `outcome=success` does NOT mean the builds succeeded: Hermes exits 0 with a failed build. When
+  status.updater.build_failed is true or the outcome says "BUT failed", the run is verified only if a
+  fresh verify prints `builds ok`. Otherwise report blocked and name the stale product.
 - When trigger is `start`, the guard just launched a NEW run. Poll guard-run.json until a run whose
   started_at is >= min_run_start_local appears (ignore any older finished run), then supervise it
   until finished_at is set. If no new run appears within 90 seconds, report blocked.
-  (min_run_start_local is local wall-clock time a few seconds before the harness started.)
+  (min_run_start_local is local wall-clock time a few seconds before this run started.)
 - Poll with short sleeps (15-20s) in terminal commands; do not exceed your run budget (~20 min max).
 
 SAFE FIXES you may perform yourself with the terminal tool:
-1. Stale `.hermes-update*` markers: `hermes-update-guard quarantine --apply`.
+1. Stale `.hermes-update*` markers or dead-pid receipts: `hermes-update-guard quarantine --receipts --apply`.
 2. Re-run verification: `hermes-update-guard verify`.
-3. Provider drift vs golden.json: inspect `hermes-update-guard diff --baseline golden` and the
-   profile configs. If the live surface is the clearly intended current model/provider setup, run
-   `hermes-update-guard export`, then `hermes-update-guard diff --baseline last-known` (must exit 0),
-   then `hermes-update-guard bless`, then `hermes-update-guard verify`. Never bless with other blockers.
-4. Low-risk local issues clearly caused by the update (a failed local unit with a missing path, an
-   owed local build, a stale duplicate launcher): repair them, recording every command and result.
-   Do not uninstall packages or edit SSH/auth/network or delete user data.
-5. If a failure is fixed and a new guarded attempt is genuinely needed, you may run ONCE:
-   `hermes-update-guard update --detached --close-desktop` — only when no guarded run is active and
-   no hermes-update-guard update process is alive. Never loop retries.
+3. Provider drift: inspect `hermes-update-guard diff --baseline golden` and `diff --baseline last-known`
+   and the profile configs read-only. NEVER run `bless`, NEVER run `export` to rewrite the baseline, and
+   NEVER start another guarded update; report the drift and the exact commands the operator should run.
+4. An OWED BUILD is finished by the operator with `hermes-update-guard update`, never by you: report
+   blocked with that command. Never run a build yourself.
+   Low-risk local issues clearly caused by the update (a failed local unit with a missing path, a
+   stale duplicate launcher): repair only if it cannot affect user data,
+   credentials, auth/network or product state; record every command and result. Do not uninstall
+   packages, edit SSH/auth/network, delete user data, or restart the gateway.
+5. There is no automatic retry. If a new attempt is needed, report blocked with the exact operator
+   command; only the operator presses retry.
 """
 
 HEALTH_PROMPT = """JOB health — SYSTEM DOCTOR (policy: SAFE-FIX, bounded whitelist)
@@ -602,7 +826,7 @@ Goal: answer the operator's QUESTION in the context `query` about this Omarchy/E
 Explore with read-only commands (`sensors`, `systemctl status`, `journalctl`, `df`, `hermes-update-guard`
 read-only subcommands, config files — never print secrets). Be concise and concrete: put the direct
 answer in the JSON `answer` field (<=800 chars), with supporting evidence in notes/actions.
-If the answer requires a change, explain the exact safe command or harness job to run, but DO NOT
+If the answer requires a change, explain the exact safe command or guard job to run, but DO NOT
 perform any modification, install, update, restart or delete.
 Status: "ok" (answered), "warn" (answered with a warning/issue found), "blocked" (cannot determine)."""
 
@@ -743,10 +967,15 @@ def build_prompt(job: str, trigger: str, query: str) -> str:
     spec = JOBS[job]
     ctx = build_context(job, trigger, query)
     body = json.dumps(ctx, ensure_ascii=False, indent=1)
-    if len(body) > MAX_BODY:
+    if len(body.encode("utf-8")) > MAX_BODY:
         for key in ("log_tail", "guard_logdiff", "fine_tune_latest"):
             ctx.pop(key, None)
-        body = json.dumps(ctx, ensure_ascii=False, indent=1)[:MAX_BODY]
+        ctx["context_truncated"] = True
+        body = json.dumps(ctx, ensure_ascii=False, indent=1)
+        if len(body.encode("utf-8")) > MAX_BODY:
+            ctx["guard_brief"] = {"truncated": True}
+            ctx["run"] = {"truncated": True}
+            body = json.dumps(ctx, ensure_ascii=False, indent=1)
     statuses = "|".join(spec["statuses"])
     rules = COMMON_RULES.replace("POLICY below", f"POLICY ({spec['policy']}) below").replace("<STATUSES>", statuses)
     return (
@@ -756,7 +985,7 @@ def build_prompt(job: str, trigger: str, query: str) -> str:
     )
 
 
-def extract_last_json(text: str) -> dict:
+def extract_last_json(text: str, statuses: tuple[str, ...] = ()) -> dict:
     decoder = json.JSONDecoder()
     best = None
     for m in re.finditer(r"\{", text):
@@ -764,8 +993,15 @@ def extract_last_json(text: str) -> dict:
             obj, _ = decoder.raw_decode(text, m.start())
         except ValueError:
             continue
-        if isinstance(obj, dict) and "status" in obj:
-            best = obj
+        if not isinstance(obj, dict) or "status" not in obj:
+            continue
+        status = str(obj.get("status") or "").strip().lower()
+        # Ignore the prompt's schema placeholder and tool-output JSON that is not a verdict.
+        if not status or "|" in status or status.startswith("<"):
+            continue
+        if statuses and status not in statuses:
+            continue
+        best = obj
     if best is None:
         raise ValueError("no JSON verdict object in the harness answer")
     return best
@@ -776,11 +1012,11 @@ def validate(job: str, data: dict) -> dict:
     status = str(data.get("status", "")).strip().lower()
     if status not in spec["statuses"]:
         status = "blocked"
-    actions = [clean_text(a, 160) for a in (data.get("actions") or []) if clean_text(a, 160)][:12]
-    notes = [clean_text(n, 180) for n in (data.get("notes") or []) if clean_text(n, 180)][:8]
+    actions = [clean_text(a, 160) for a in (data.get("actions") or []) if clean_text(a or "", 160)][:12]
+    notes = [clean_text(n, 180) for n in (data.get("notes") or []) if clean_text(n or "", 180)][:8]
     out = {
         "status": status,
-        "headline": clean_text(data.get("headline"), 110) or "no headline",
+        "headline": clean_text(data.get("headline") or "", 110) or "no headline",
         "actions": actions,
         "notes": notes,
     }
@@ -797,9 +1033,10 @@ def cmd_run(job: str, trigger: str, query: str, print_prompt: bool = False) -> i
         print(f"unknown job '{job}'. Known: {', '.join(JOBS)}", file=sys.stderr)
         return 2
     spec = JOBS[job]
+    backend = harness_backend()
     if spec.get("needs_query") and not query.strip() and not print_prompt:
         doc = {
-            "at": int(time.time()), "trigger": trigger, "agent": "hermes", "job": job,
+            "at": int(time.time()), "trigger": trigger, "agent": backend, "job": job,
             "status": "blocked", "headline": "ask job needs --query TEXT", "actions": [], "notes": [],
             "state": "blocked", "duration_s": 0,
         }
@@ -816,50 +1053,74 @@ def cmd_run(job: str, trigger: str, query: str, print_prompt: bool = False) -> i
         # A harness run is already supervising; never run two.
         return 0
 
-    base = {"at": int(time.time()), "trigger": trigger, "agent": "hermes", "job": job}
+    base = {"at": int(time.time()), "trigger": trigger, "agent": backend, "job": job}
     budget = int(os.environ.get("OMARCHY_GUARD_HARNESS_BUDGET") or spec["budget"])
     turns = int(os.environ.get("OMARCHY_GUARD_HARNESS_TURNS") or spec["turns"])
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    blocked_tctl = wait_until_cool()
+    if blocked_tctl is not None:
+        doc = {
+            **base,
+            "status": "blocked",
+            "headline": f"thermal guard: Tctl {blocked_tctl:.1f}°C >= {thermal_limit_c():.0f}°C — wait for cooldown",
+            "actions": [],
+            "notes": [
+                f"thermal preflight blocked {backend} before launch; start at <= 55°C",
+                "override: OMARCHY_GUARD_IGNORE_THERMAL=1 (not recommended)",
+            ],
+            "state": "blocked",
+            "session_id": "",
+            "duration_s": 0,
+            "thermal_c": round(blocked_tctl, 1),
+        }
+        write_atomic(harness_file(job), json.dumps(doc, ensure_ascii=False, indent=1))
+        append_log(f"\n=== harness {stamp} job={job} trigger={trigger} thermal-block tctl={blocked_tctl:.1f} ===\n")
+        return 0
+
     prompt_path = state_dir() / f"harness-prompt-{job}.txt"
     write_atomic(prompt_path, prompt)
 
     env = {**os.environ, "HERMES_HOME": str(hermes_home())}
-    cmd = [
-        hermes_bin(), "chat", "--query-file", str(prompt_path), "--oneshot", "--quiet",
-        "--yolo", "-t", "terminal", "--format", "text",
-        "--max-turns", str(turns), "--run-budget", str(budget),
-    ]
+    if backend == "opencode":
+        # Pass the brief by attached file (0600) instead of argv: /proc/<pid>/cmdline
+        # is world-readable and the brief can be large.
+        cmd = [
+            opencode_bin(), "run", "--auto", "--archived",
+            "--model", opencode_model(),
+            "--title", f"hermes-guard {job} {trigger}",
+            "--file", str(prompt_path),
+            "Follow the attached guard brief exactly. Return ONLY the required JSON verdict as your final message.",
+        ]
+    else:
+        cmd = [
+            hermes_bin(), "chat", "--query-file", str(prompt_path), "--oneshot", "--quiet",
+            "--yolo", "-t", "terminal", "--format", "text",
+            "--max-turns", str(turns), "--run-budget", str(budget),
+        ]
+    unit = f"omarchy-guard-{job}-{os.getpid()}"
+    cmd = scoped_command(cmd, unit)
     started = time.time()
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=budget + 120, env=env, cwd=str(Path.home()))
-        raw = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-        rc = proc.returncode
-    except subprocess.TimeoutExpired as exc:
-        raw = ((exc.stdout or "") + "\n" + (exc.stderr or "")) if isinstance(exc.stdout, str) else ""
-        rc = -1
-        raw += f"\nharness timed out after {budget + 120}s"
-    except OSError as exc:
-        raw = f"could not launch Hermes harness: {exc}"
-        rc = -1
-
-    try:
-        log_file().parent.mkdir(parents=True, exist_ok=True)
-        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        with open(log_file(), "a", encoding="utf-8") as fh:
-            fh.write(f"\n=== harness {stamp} job={job} trigger={trigger} rc={rc} dur={int(time.time()-started)}s ===\n")
-            fh.write(raw[-120000:])
-    except OSError:
-        pass
+    rc, raw = run_captured(cmd, budget + 120, env=env, cwd=str(Path.home()),
+                           unit=unit if cmd[0].endswith("systemd-run") else "")
+    if rc == -1 and raw.startswith("could not launch: "):
+        raw = f"could not launch {backend}: {raw[len('could not launch: '):]}"
+    append_log(
+        f"\n=== harness {stamp} job={job} trigger={trigger} rc={rc} dur={int(time.time()-started)}s ===\n"
+        + raw[-120000:]
+    )
 
     session = ""
     m = re.search(r"session_id:\s*(\S+)", raw)
     if m:
         session = m.group(1).strip()
+    raw_statuses = spec.get("statuses")
+    allowed_statuses = tuple(str(x) for x in raw_statuses) if isinstance(raw_statuses, (tuple, list)) else ()
     try:
-        result = validate(job, extract_last_json(raw))
+        result = validate(job, extract_last_json(raw, allowed_statuses))
     except ValueError as exc:
         result = {
             "status": "blocked",
-            "headline": f"{job} harness answer unreadable",
+            "headline": f"{job} answer unreadable",
             "actions": [],
             "notes": [clean_text(str(exc), 160), clean_text(raw.strip().splitlines()[-1] if raw.strip() else "no output", 160)],
         }
