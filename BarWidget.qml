@@ -554,7 +554,13 @@ BarWidget {
   function readLog() {
     if (logProcess.running) return
     // Trim each line so a long log line wraps into the tail instead of pushing the card taller.
-    logProcess.command = ["sh", "-c", "tail -n 4 \"$1\" | cut -c1-46", "sh", root.logPath]
+    // Guard <=0.9.1 could leave log_path pointing at a missing file after moving the
+    // live log into guard-history/ (fixed in 0.9.2): fall back to the newest history log.
+    logProcess.command = [
+      "sh", "-c",
+      "p=\"$1\"; if [ ! -f \"$p\" ]; then p=$(ls -t \"$2\"/*.log 2>/dev/null | head -1); fi; [ -f \"$p\" ] && tail -n 4 \"$p\" | cut -c1-46",
+      "sh", root.logPath, root.homeDir + "/.hermes/backups/guard-history"
+    ]
     logProcess.running = true
   }
 

@@ -1,6 +1,8 @@
 import importlib.util
+import json
 import os
 import pathlib
+import tempfile
 import unittest
 from unittest import mock
 
@@ -60,6 +62,26 @@ class RedactionTests(unittest.TestCase):
     def test_leaves_ordinary_text_alone(self):
         text = "Tctl 54.2 C, verify PASS, run 20261219-184706"
         self.assertEqual(harness.redact_text(text), text)
+
+
+class LogFallbackTests(unittest.TestCase):
+    def test_log_tail_falls_back_to_newest_guard_history_log(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = pathlib.Path(td)
+            backups = home / "backups"
+            hist = backups / "guard-history"
+            hist.mkdir(parents=True)
+            old = hist / "20261219-184706.log"
+            new = hist / "20261224-001305.log"
+            old.write_text("old line\n")
+            new.write_text("new line\n")
+            os.utime(old, (1_000_000, 1_000_000))
+            os.utime(new, (2_000_000, 2_000_000))
+            run = backups / "guard-run.json"
+            run.write_text(json.dumps({"log_path": str(backups / "guard-update.log")}))
+            with mock.patch.object(harness, "hermes_home", return_value=home), \
+                    mock.patch.object(harness, "run_file", return_value=run):
+                self.assertIn("new line", harness.log_tail())
 
 
 class ThermalAndScopeTests(unittest.TestCase):
