@@ -431,10 +431,21 @@ def guard_status() -> dict:
 
 
 def log_tail() -> str:
-    candidates = [hermes_home() / "backups" / "guard-update.log"]
+    candidates = []
     raw = read_json(run_file())
     if isinstance(raw, dict) and isinstance(raw.get("log_path"), str):
         candidates.insert(0, Path(raw["log_path"]))
+    candidates.append(hermes_home() / "backups" / "guard-update.log")
+    # Guard <=0.9.1 could move a detached run's live log into guard-history under
+    # the previous run id (fixed in 0.9.2); fall back to the newest rotated log.
+    hist = hermes_home() / "backups" / "guard-history"
+    try:
+        candidates.extend(sorted(
+            (p for p in hist.glob("*.log") if p.is_file()),
+            key=lambda p: p.stat().st_mtime, reverse=True,
+        )[:3])
+    except OSError:
+        pass
     for path in candidates:
         try:
             if path.is_file():
